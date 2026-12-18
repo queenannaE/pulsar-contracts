@@ -25,6 +25,7 @@ A machine-readable ABI is available at [`docs/contract-abi.json`](./contract-abi
 - [HTTP Error Response Format](#http-error-response-format)
 - [TypeScript SDK](#typescript-sdk)
 - [HTTP API (Off-Chain Services)](#http-api-off-chain-services)
+  - [API Versioning](#api-versioning)
   - [Health Endpoints](#health-endpoints)
   - [Merchant Routes](#merchant-routes)
   - [Payment Routes](#payment-routes)
@@ -351,9 +352,9 @@ verifying that `signature` is a valid ed25519 signature of the serialised
 
 ---
 
-### HTTP API: `POST /api/payments`
+### HTTP API: `POST /api/v1/payments`
 
-The backend exposes `POST /api/payments` as a thin wrapper around
+The backend exposes `POST /api/v1/payments` as a thin wrapper around
 `process_payment_with_signature`.
 
 #### `Idempotency-Key` header
@@ -371,7 +372,7 @@ Clients **should** send an `Idempotency-Key` request header with every call:
 - After 24 hours the cache entry expires and the key may be reused.
 
 ```http
-POST /api/payments
+POST /api/v1/payments
 Content-Type: application/json
 Idempotency-Key: 6f1c2b9e-3a4d-4f8e-9c1a-2b7d5e0f8a31
 
@@ -388,7 +389,7 @@ See [IDEMPOTENCY_GUIDE.md](./IDEMPOTENCY_GUIDE.md) for end-to-end retry guidance
 
 ### Batch Payment Initiation
 
-#### `POST /api/payments/batch`
+#### `POST /api/v1/payments/batch`
 
 Submits multiple payment orders in a single HTTP request. Each order is
 submitted as its own Soroban transaction (one `process_payment_with_signature`
@@ -527,7 +528,7 @@ Same signature as `get_merchant_payment_history` but scoped to a payer.
 
 ---
 
-#### REST: `GET /api/payments`
+#### REST: `GET /api/v1/payments`
 
 Returns a paginated page of payments. Accepts the following query parameters:
 
@@ -1065,6 +1066,73 @@ Unless stated otherwise:
   listed per endpoint.
 - Amounts are serialised as strings to avoid precision loss on `i128` values.
 
+### API Versioning
+
+All merchant and payment routes are versioned under `/api/v1/`. The unversioned
+`/api/...` paths are **not** supported and will return `404`. When a breaking
+change is required, a new version (`/api/v2/`) is introduced and the previous
+version is kept available for a **6-month overlap period** before being
+removed. Clients should discover supported versions via the meta endpoint
+below rather than hard-coding assumptions about the current version.
+
+#### `GET /api`
+
+Meta endpoint listing the supported API versions and their deprecation dates.
+This endpoint is **not** versioned and is always available.
+
+**Response `200 OK`**
+
+```json
+{
+  "versions": [
+    {
+      "version": "v1",
+      "status": "current",
+      "basePath": "/api/v1",
+      "deprecated": false,
+      "deprecationDate": null,
+      "sunsetDate": null
+    }
+  ]
+}
+```
+
+| Field             | Type              | Description |
+|---|---|---|
+| `versions`        | `object[]`        | All currently supported API versions |
+| `version`         | `string`          | Version identifier, e.g. `v1` |
+| `status`          | `string`          | `current` \| `deprecated` |
+| `basePath`        | `string`          | Base path for the version, e.g. `/api/v1` |
+| `deprecated`      | `boolean`         | `true` once the version is deprecated |
+| `deprecationDate` | `string \| null`  | ISO-8601 date the version was deprecated, `null` if current |
+| `sunsetDate`      | `string \| null`  | ISO-8601 date the version will be removed (6 months after deprecation), `null` if current |
+
+When `v2` is introduced, `v1` remains available for 6 months and the response
+will list both versions, e.g.:
+
+```json
+{
+  "versions": [
+    {
+      "version": "v2",
+      "status": "current",
+      "basePath": "/api/v2",
+      "deprecated": false,
+      "deprecationDate": null,
+      "sunsetDate": null
+    },
+    {
+      "version": "v1",
+      "status": "deprecated",
+      "basePath": "/api/v1",
+      "deprecated": true,
+      "deprecationDate": "2025-01-01",
+      "sunsetDate": "2025-07-01"
+    }
+  ]
+}
+```
+
 ---
 
 ### Health Endpoints
@@ -1093,9 +1161,9 @@ The analytics service exposes the same liveness contract.
 
 ### Merchant Routes
 
-Base path: `/merchants` (`api/src/routes/merchants.js`).
+Base path: `/api/v1/merchants` (`api/src/routes/merchants.js`).
 
-#### `GET /merchants/:address`
+#### `GET /api/v1/merchants/:address`
 
 Returns the merchant record for `address`.
 
@@ -1124,7 +1192,7 @@ Returns the merchant record for `address`.
 
 ---
 
-#### `GET /merchants/:address/payments`
+#### `GET /api/v1/merchants/:address/payments`
 
 Paginated payment history for a merchant. Query parameters mirror
 `get_merchant_payment_history` on the contract.
@@ -1162,9 +1230,9 @@ Paginated payment history for a merchant. Query parameters mirror
 
 ### Payment Routes
 
-Base path: `/payments` (`api/src/routes/payments.js`).
+Base path: `/api/v1/payments` (`api/src/routes/payments.js`).
 
-#### `GET /payments/:orderId`
+#### `GET /api/v1/payments/:orderId`
 
 Returns a single payment record. `orderId` is the hex-encoded `Bytes` order ID.
 
@@ -1189,7 +1257,7 @@ Returns a single payment record. `orderId` is the hex-encoded `Bytes` order ID.
 
 ---
 
-#### `POST /payments`
+#### `POST /api/v1/payments`
 
 Submits a signed payment order to the contract.
 

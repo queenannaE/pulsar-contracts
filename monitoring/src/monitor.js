@@ -19,6 +19,37 @@ const config = require("./config");
 const { Metrics } = require("./metrics");
 const { alert } = require("./alerts");
 
+// ── Log redaction helpers ──────────────────────────────────────────────────
+
+/**
+ * Redact a URL so only its scheme and host (including port) are shown.
+ * Paths, query strings, fragments and any embedded credentials/tokens are
+ * stripped. Non-URL or unparseable values are reduced to a safe placeholder.
+ *
+ * SEC-023: webhook URLs (Slack/PagerDuty/etc.) frequently embed secret
+ * tokens in their path, so they must never be written to logs in full.
+ *
+ * @param {string|undefined|null} value  URL to redact.
+ * @returns {string} Redacted representation (e.g. "https://hooks.slack.com").
+ */
+function redactUrl(value) {
+  if (typeof value !== "string" || value.trim() === "") {
+    return "<unset>";
+  }
+  try {
+    const parsed = new URL(value);
+    if (!parsed.protocol || !parsed.host) {
+      return "<redacted>";
+    }
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch (_) {
+    return "<redacted>";
+  }
+}
+
+module.exports = { redactUrl };
+=======
+
 // ── Graceful shutdown state ────────────────────────────────────────────────
 
 /** Maximum time (ms) to wait for in-flight work before forcing exit. */
@@ -300,11 +331,14 @@ async function main() {
     );
   }
 
+  // SEC-023: never log the full alert webhook URL — it may embed a secret
+  // token. Only the scheme+host is emitted.
   await alert(
     "info",
     `Pulsar contract monitor starting. contract=${config.contractId} ` +
-      `horizon=${config.horizonUrl} poll_interval=${config.pollIntervalMs}ms ` +
-      `custom_ca=${config.horizonCaCert ? "yes" : "no"}`
+      `horizon=${redactUrl(config.horizonUrl)} poll_interval=${config.pollIntervalMs}ms ` +
+      `custom_ca=${config.horizonCaCert ? "yes" : "no"} ` +
+      `alert_webhook=${redactUrl(config.alertWebhookUrl)}`
   );
 
   // Log initial metric snapshot.
@@ -361,7 +395,7 @@ async function pingContract() {
     await alert(
       "ping_failed",
       `Contract liveness check failed: ${err.message}`,
-      { contract_id: config.contractId, horizon_url: config.horizonUrl }
+      { contract_id: config.contractId, horizon_url: redactUrl(config.horizonUrl) }
     );
   }
 
@@ -459,3 +493,6 @@ main().catch((err) => {
   console.error("[monitor] Fatal error:", err);
   process.exit(1);
 });
+
+// SEC-023: expose the redaction helper for unit testing.
+module.exports = { redactUrl };
