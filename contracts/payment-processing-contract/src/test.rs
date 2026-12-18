@@ -1626,6 +1626,63 @@ fn test_payer_history_pagination() {
     assert!(page2.records.get(0).unwrap().amount > page1.records.get(1).unwrap().amount);
 }
 
+/// SC-068: `PaymentFilter.tokens` must be bounded by `MAX_FILTER_TOKENS`.
+/// A filter with exactly the limit is accepted; one token more is rejected
+/// with `InvalidInput`.
+#[test]
+fn test_payer_history_filter_tokens_limit() {
+    let (env, client) = setup();
+    let (_admin, _merchant, payer, _token) = setup_payer_history(&env, &client, &[100, 200]);
+
+    // Exactly MAX_FILTER_TOKENS (20) tokens — accepted.
+    let mut tokens_at_limit = Vec::new(&env);
+    for _ in 0..20 {
+        tokens_at_limit.push_back(Address::generate(&env));
+    }
+    let filter_ok = PaymentFilter {
+        date_start: None,
+        date_end: None,
+        amount_min: None,
+        amount_max: None,
+        tokens: Some(tokens_at_limit),
+        status: StatusFilter::Any,
+    };
+    let page = client.get_payer_payment_history(
+        &payer,
+        &None,
+        &10,
+        &Some(filter_ok),
+        &SortField::Date,
+        &SortOrder::Ascending,
+    );
+    assert_eq!(page.total, 0);
+
+    // One token over the limit (21) — rejected with InvalidInput.
+    let mut tokens_over_limit = Vec::new(&env);
+    for _ in 0..21 {
+        tokens_over_limit.push_back(Address::generate(&env));
+    }
+    let filter_too_many = PaymentFilter {
+        date_start: None,
+        date_end: None,
+        amount_min: None,
+        amount_max: None,
+        tokens: Some(tokens_over_limit),
+        status: StatusFilter::Any,
+    };
+    assert_eq!(
+        client.try_get_payer_payment_history(
+            &payer,
+            &None,
+            &10,
+            &Some(filter_too_many),
+            &SortField::Date,
+            &SortOrder::Ascending,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
 // ── Whitelist tests ───────────────────────────────────────────────────────────
 
 #[test]

@@ -1,5 +1,25 @@
 // SPDX-License-Identifier: MIT
-use soroban_sdk::{Env, String, Vec};
+use soroban_sdk::{Address, Env, String, Vec};
+
+use crate::errors::PaymentError;
+
+/// Maximum number of token addresses allowed in a `PaymentFilter.tokens` list.
+pub const MAX_FILTER_TOKENS: u32 = 20;
+
+/// Validate the `tokens` list of a payment filter.
+///
+/// Returns `PaymentError::InvalidInput` when the list is present and contains
+/// more than `MAX_FILTER_TOKENS` addresses, preventing unbounded scans.
+pub fn validate_payment_filter_tokens(
+    tokens: &Option<Vec<Address>>,
+) -> Result<(), PaymentError> {
+    if let Some(tokens) = tokens {
+        if tokens.len() > MAX_FILTER_TOKENS {
+            return Err(PaymentError::InvalidInput);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidationIssue {
@@ -115,6 +135,24 @@ mod tests {
         assert!(s.len() <= 2);
         // Empty input yields an empty string.
         assert_eq!(sanitize_bytes(&env, &[], 8).len(), 0);
+    }
+
+    #[test]
+    fn rejects_filter_tokens_exceeding_limit() {
+        let env = Env::default();
+
+        let mut tokens = Vec::new(&env);
+        for _ in 0..MAX_FILTER_TOKENS {
+            tokens.push_back(Address::generate(&env));
+        }
+        assert!(validate_payment_filter_tokens(&Some(tokens.clone())).is_ok());
+
+        tokens.push_back(Address::generate(&env));
+        assert_eq!(
+            validate_payment_filter_tokens(&Some(tokens)),
+            Err(PaymentError::InvalidInput)
+        );
+        assert!(validate_payment_filter_tokens(&None).is_ok());
     }
 
     #[test]
