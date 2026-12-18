@@ -54,3 +54,31 @@ describe('analytics API authentication', () => {
     }
   });
 });
+
+describe('analytics API summary response schema', () => {
+  const validKey = 'test-analytics-key';
+  let app: ReturnType<typeof createApp>;
+
+  beforeEach(() => {
+    process.env.ANALYTICS_API_KEYS = validKey;
+    app = createApp();
+  });
+
+  afterEach(() => {
+    delete process.env.ANALYTICS_API_KEYS;
+  });
+
+  // Snapshot test for GET /analytics/summary.
+  // The snapshot covers payment_count, total_payment_volume, refund_count,
+  // refund_rate, top_merchants_by_volume and any other fields returned by the
+  // endpoint. If the response schema changes intentionally, update the
+  // snapshot manually (e.g. `vitest -u`) and review the diff carefully.
+  it('matches the summary response snapshot', async () => {
+    const res = await request(app)
+      .get('/analytics/summary')
+      .set('Authorization', `Bearer ${validKey}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchSnapshot();
+  });
+});

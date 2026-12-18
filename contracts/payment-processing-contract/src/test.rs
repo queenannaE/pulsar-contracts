@@ -1665,6 +1665,58 @@ fn test_set_whitelist_mode_non_admin_fails() {
     );
 }
 
+/// SC-065: Removing an address from the whitelist does NOT deactivate an
+/// already-registered merchant. The merchant stays active and can continue
+/// to receive payments unless the admin explicitly calls
+/// `deactivate_merchant`. This documents the whitelist enforcement model:
+/// the whitelist gates registration only, not ongoing merchant status.
+#[test]
+fn test_whitelist_removal_does_not_deactivate_registered_merchant() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.set_whitelist_mode(&admins(&env, &admin), &true);
+    client.approve_merchant_registration(&admins(&env, &admin), &merchant);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    assert!(client.get_merchant(&merchant).active);
+
+    // Remove the merchant from the whitelist after registration.
+    client.remove_merchant_from_whitelist(&admins(&env, &admin), &merchant);
+
+    // The existing merchant must remain active: whitelist removal is not a
+    // retroactive deactivation.
+    assert!(
+        client.get_merchant(&merchant).active,
+        "removing from whitelist must not deactivate an already-registered merchant"
+    );
+
+    // Payments to the still-active merchant continue to succeed.
+    mint(&env, &token, &payer, 5000);
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    let result = client.try_process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+    assert!(
+        result.is_ok(),
+        "expected payment to succeed for an active merchant removed from the whitelist, got {:?}",
+        result
+    );
+
+    // Only an explicit deactivation stops the merchant from receiving payments.
+    client.deactivate_merchant(&merchant);
+    assert!(!client.get_merchant(&merchant).active);
+}
+
 // ── Archive / cleanup tests ───────────────────────────────────────────────────
 
 #[test]

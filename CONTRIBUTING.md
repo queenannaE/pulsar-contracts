@@ -235,6 +235,25 @@ cannot bypass them. Maintainers (repo admins) can view and edit the settings
 at:
 `https://github.com/queenannaE/pulsar-contracts/settings/branches`
 
+### `develop` branch protection
+
+The `develop` branch is used for pre-release integration and is protected with
+the following enforced settings:
+
+| Rule | Setting |
+|------|---------|
+| Required approving reviews | At least **1** before merging |
+| Required status checks | All CI jobs must pass (see the list above) |
+| No direct pushes | All changes must arrive via a pull request |
+| No force-pushes | `git push --force` to `develop` is rejected |
+
+Direct pushes and force-pushes to `develop` are prohibited so that no change
+can bypass CI or review before it reaches the integration branch.
+
+These rules are enforced via GitHub branch protection settings and must be
+verified in the repository settings (Settings → Branches) at:
+`https://github.com/queenannaE/pulsar-contracts/settings/branches`
+
 ## Tagging Convention
 
 Release tags **must** follow [semantic versioning](https://semver.org/) in the

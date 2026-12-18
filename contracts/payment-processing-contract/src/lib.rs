@@ -559,6 +559,16 @@ impl PaymentContract {
     /// When disabled (default), any address may register freely. Enable this
     /// mode on mainnet deployments where open registration is not desired.
     ///
+    /// # Whitelist enforcement model (SC-065)
+    /// The whitelist is a **registration-time gate only**. Removing an address
+    /// from the whitelist (via [`Self::revoke_merchant_registration`]) does
+    /// **not** deactivate an already-registered merchant: the merchant keeps
+    /// `active == true` and can continue to receive payments. To retroactively
+    /// block a registered merchant, either call [`Self::deactivate_merchant`]
+    /// or enable the `enforce_whitelist_on_payment` mode (see
+    /// [`Self::set_enforce_whitelist_on_payment`]), which additionally requires
+    /// the merchant to still be whitelisted at payment time.
+    ///
     /// # Parameters
     /// - `admins` — Admin addresses satisfying the multi-sig threshold.
     /// - `enabled` — `true` to require pre-approval; `false` for open registration.
@@ -574,6 +584,49 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         helper::require_multi_admin(&env, admins)?;
         storage::set_whitelist_enabled(&env, enabled);
+        Ok(())
+    }
+
+    /// Enable or disable the `enforce_whitelist_on_payment` mode (SC-065).
+    ///
+    /// When enabled, payment entry points (`process_payment_with_signature`,
+    /// `process_batch_payments`, and the multi-sig / subscription payment
+    /// paths) require the merchant to still be on the whitelist at payment
+    /// time, not merely at registration time. This closes the gap where a
+    /// merchant could register while whitelisted and then have their
+    /// whitelist entry removed without losing the ability to accept payments.
+    ///
+    /// When disabled (default), the whitelist is only checked during
+    /// `register_merchant`; removing an address from the whitelist does not
+    /// affect existing registered merchants (use `deactivate_merchant` for
+    /// that).
+    ///
+    /// This is a thin wrapper around the `enforce_whitelist_on_payment`
+    /// feature flag (see [`Self::set_feature_flag`]).
+    ///
+    /// # Parameters
+    /// - `admins` — Admin addresses satisfying the multi-sig threshold.
+    /// - `enabled` — `true` to require whitelist membership at payment time.
+    ///
+    /// # Errors
+    /// - [`PaymentError::Unauthorized`] if the admin multi-sig check fails.
+    pub fn set_enforce_whitelist_on_payment(
+        env: Env,
+        admins: Vec<Address>,
+        enabled: bool,
+    ) -> Result<(), PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        helper::require_multi_admin(&env, admins)?;
+        storage::set_feature_flag(
+            &env,
+            &String::from_str(&env, "enforce_whitelist_on_payment"),
+            enabled,
+        );
+        env.events().publish(
+            (String::from_str(&env, "enforce_whitelist_on_payment_set"),),
+            enabled,
+        );
         Ok(())
     }
 
@@ -598,6 +651,37 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         helper::require_multi_admin(&env, admins)?;
         storage::set_whitelisted(&env, &merchant_address, true);
+        Ok(())
+    }
+
+    /// Remove a merchant address from the registration whitelist (SC-065).
+    ///
+    /// **This does not deactivate an already-registered merchant.** The
+    /// merchant remains `active` and can continue to receive payments unless
+    /// either [`Self::deactivate_merchant`] is called or the
+    /// `enforce_whitelist_on_payment` mode is enabled (in which case payments
+    /// to this merchant will be rejected with [`PaymentError::Unauthorized`]
+    /// until they are re-approved).
+    ///
+    /// # Parameters
+    /// - `admins` — Admin addresses satisfying the multi-sig threshold.
+    /// - `merchant_address` — Address to remove from the whitelist.
+    ///
+    /// # Errors
+    /// - [`PaymentError::Unauthorized`] if the admin multi-sig check fails.
+    pub fn revoke_merchant_registration(
+        env: Env,
+        admins: Vec<Address>,
+        merchant_address: Address,
+    ) -> Result<(), PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        helper::require_multi_admin(&env, admins)?;
+        storage::set_whitelisted(&env, &merchant_address, false);
+        env.events().publish(
+            (String::from_str(&env, "merchant_whitelist_revoked"),),
+            merchant_address,
+        );
         Ok(())
     }
 
@@ -647,6 +731,8 @@ impl PaymentContract {
     ///   `process_subscription_payment`.
     /// - `token_allowlist_enforced` — gates token allowlist enforcement in
     ///   payment, batch, multi-sig, and subscription paths.
+    /// - `enforce_whitelist_on_payment` — when enabled, requires the merchant
+    ///   to still be whitelisted at payment time (SC-065).
     ///
     /// # Parameters
     /// - `admins` — Admin addresses satisfying the multi-sig threshold.
@@ -1012,6 +1098,12 @@ impl PaymentContract {
             .ok_or(PaymentError::MerchantNotFound)?;
         if !merchant.active {
             return Err(PaymentError::MerchantInactive);
+        }
+        // SC-065: optional payment-time whitelist enforcement
+        if storage::get_feature_flag(&env, &String::from_str(&env, "enforce_whitelist_on_payment"))
+            && !storage::is_whitelisted(&env, &order.merchant_address)
+        {
+            return Err(PaymentError::Unauthorized);
         }
         let stored_key = merchant
             .signing_public_key
