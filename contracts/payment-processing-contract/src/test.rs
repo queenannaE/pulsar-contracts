@@ -2401,6 +2401,54 @@ fn test_create_subscription_success() {
     assert_eq!(sub.status, crate::types::SubscriptionStatus::Active);
 }
 
+/// SC-061: create_subscription must emit a `subscription_created` event with
+/// payload (subscription_id, payer, merchant, interval, amount, token).
+#[test]
+fn test_create_subscription_emits_event() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    let sub_id = bytes(&env, "SUB_EVT");
+    let plan = make_plan(&env, &token);
+
+    let before = env.events().all().len();
+    client.create_subscription(&payer, &merchant, &sub_id, &plan);
+
+    let events = env.events().all();
+    assert!(
+        events.len() > before,
+        "subscription_created event must be emitted"
+    );
+
+    let topic = soroban_sdk::Symbol::new(&env, "subscription_created");
+    let mut found = false;
+    for i in before..events.len() {
+        let (_contract, topics, data) = events.get(i).unwrap();
+        if topics.len() > 0 && topics.get(0).unwrap() == topic.clone().into() {
+            let (ev_sub_id, ev_payer, ev_merchant, ev_interval, ev_amount, ev_token): (
+                Bytes,
+                Address,
+                Address,
+                u64,
+                i128,
+                Address,
+            ) = data.try_into().unwrap();
+            assert_eq!(ev_sub_id, sub_id);
+            assert_eq!(ev_payer, payer);
+            assert_eq!(ev_merchant, merchant);
+            assert_eq!(ev_interval, plan.interval);
+            assert_eq!(ev_amount, plan.amount);
+            assert_eq!(ev_token, token);
+            found = true;
+        }
+    }
+    assert!(found, "subscription_created event with expected payload not found");
+}
+
 #[test]
 fn test_create_subscription_duplicate_fails() {
     let (env, client) = setup();
@@ -2935,6 +2983,60 @@ fn test_process_subscription_payment_cancelled_fails() {
     let sub_id = bytes(&env, "SUB_001");
     client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
     client.cancel_subscription(&payer, &sub_id);
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::SubscriptionNotActive))
+    );
+}
+
+/// SC-062: cancelling a subscription must prevent any subsequent charge, even
+/// after the interval has elapsed.
+#[test]
+fn test_cancel_subscription_blocks_subsequent_charge() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    let sub_id = bytes(&env, "SUB_CANCEL_RACE");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // Cancel before any charge happens.
+    client.cancel_subscription(&payer, &sub_id);
+
+    // Even after the interval would have elapsed, the charge must be rejected.
+    env.ledger().with_mut(|l| l.timestamp = 10_000_000);
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::SubscriptionNotActive))
+    );
+}
+
+/// SC-062: cancel_pending_charge must prevent the next scheduled charge from
+/// being processed for the current interval.
+#[test]
+fn test_cancel_pending_charge_prevents_next_charge() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    let sub_id = bytes(&env, "SUB_PENDING");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // Cancel the pending charge before the next interval.
+    client.cancel_pending_charge(&payer, &sub_id);
+
+    // The next charge must be rejected.
+    env.ledger().with_mut(|l| l.timestamp = 10_000_000);
     assert_eq!(
         client.try_process_subscription_payment(&payer, &sub_id),
         Err(Ok(PaymentError::SubscriptionNotActive))

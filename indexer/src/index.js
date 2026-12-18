@@ -141,6 +141,32 @@ app.listen(PORT, () => console.log(`API listening on port ${PORT}`));
 
 // ── Indexer ───────────────────────────────────────────────────────────────────
 
+// Event types the indexer persists and exposes via the REST API. Events whose
+// topic[0] is not listed here are ignored during polling.
+const WATCHED_EVENTS = [
+  'subscription_created',
+  'payment_archived',
+];
+
+// Normalize a raw topic[0] value (string, Buffer, or ScVal-like object) into a
+// canonical event type name.
+function extractEventType(topic0) {
+  if (topic0 == null) return 'unknown';
+  let raw;
+  if (typeof topic0 === 'string') {
+    raw = topic0;
+  } else if (typeof topic0.toString === 'function') {
+    raw = topic0.toString();
+  } else {
+    raw = String(topic0);
+  }
+  return raw.trim().toLowerCase() || 'unknown';
+}
+
+function isWatchedEvent(type) {
+  return WATCHED_EVENTS.includes(type);
+}
+
 async function getLastIndexedLedger() {
   const { rows } = await db.query('SELECT MAX(ledger) AS last FROM events');
   return rows[0].last || 0;
@@ -265,13 +291,17 @@ async function poll() {
 
     for (const event of response.events) {
       if (shuttingDown) break;
+      const type = extractEventType(event.topic?.[0]);
+      if (!isWatchedEvent(type)) {
+        continue;
+      }
       const done = trackOperation();
       try {
         await saveEvent({
           ledger: event.ledger,
           txHash: event.txHash,
           contractId: event.contractId,
-          type: event.topic[0]?.toString() ?? 'unknown',
+          type,
           topic: event.topic.map(t => t.toString()),
           value: event.value,
         });
