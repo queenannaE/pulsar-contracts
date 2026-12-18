@@ -30,6 +30,8 @@ Content-Type: application/json
 }
 ```
 
+`merchantAddress` must be a valid Stellar G-address: a 56-character Ed25519 public key starting with `G` (validated with `StrKey.isValidEd25519PublicKey`). Invalid addresses are rejected with HTTP `422 Unprocessable Entity` and a descriptive error message.
+
 Response `202` (pending):
 ```json
 {
