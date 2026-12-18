@@ -444,6 +444,17 @@ impl PaymentContract {
 
     /// Register a new merchant on the contract.
     ///
+    /// # Re-registration of deactivated merchants (SC-058)
+    /// An address that is already registered **and active** is rejected with
+    /// [`PaymentError::MerchantAlreadyRegistered`]. A previously deactivated
+    /// merchant may re-register: the existing profile is reset to a fresh
+    /// active profile (new name/description/contact/category/signing key,
+    /// `registered_at` set to the current ledger timestamp, tier reset to
+    /// `Unverified`). All anti-spam checks (pause check, whitelist mode,
+    /// field validation) still apply to re-registration. Historical payment
+    /// records and stats are preserved. See
+    /// `docs/MERCHANT_REGISTRATION_ANTI_SPAM.md`.
+    ///
     /// # Parameters
     /// - `merchant_address` — The address that will own this merchant profile.
     /// - `name` — Display name (max 64 bytes).
@@ -454,7 +465,7 @@ impl PaymentContract {
     ///   payment signatures. Pass `None` to skip signature verification.
     ///
     /// # Errors
-    /// - [`PaymentError::MerchantAlreadyRegistered`] if the address is already registered.
+    /// - [`PaymentError::MerchantAlreadyRegistered`] if the address is already registered and active.
     /// - [`PaymentError::Unauthorized`] if whitelist mode is on and the address is not approved.
     /// - [`PaymentError::InvalidInput`] if any string field exceeds its length limit.
     pub fn register_merchant(
@@ -469,8 +480,10 @@ impl PaymentContract {
         storage::bump_instance_ttl(&env);
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         merchant_address.require_auth();
-        if storage::get_merchant(&env, &merchant_address).is_some() {
-            return Err(PaymentError::MerchantAlreadyRegistered);
+        if let Some(existing) = storage::get_merchant(&env, &merchant_address) {
+            if existing.active {
+                return Err(PaymentError::MerchantAlreadyRegistered);
+            }
         }
         if storage::is_whitelist_enabled(&env)
             && !storage::is_whitelisted(&env, &merchant_address)
@@ -733,6 +746,55 @@ impl PaymentContract {
     pub fn is_token_allowed(env: Env, token: Address) -> bool {
         storage::bump_instance_ttl(&env);
         storage::is_token_allowed(&env, &token)
+    }
+
+    // ── Per-payer spend limits (MISC-047) ─────────────────────────────────────
+
+    /// Set (or clear) an optional daily spend limit for a payer and token.
+    ///
+    /// When a limit is configured, `process_payment_with_signature` rejects any
+    /// payment that would push the payer's cumulative spend for the current
+    /// ledger day (UTC, reset at midnight based on `env.ledger().timestamp()`)
+    /// above `daily_limit`. Passing `daily_limit == 0` clears the limit.
+    ///
+    /// # Parameters
+    /// - `admins` — Admin addresses satisfying the multi-sig threshold.
+    /// - `payer` — The payer address the limit applies to.
+    /// - `token` — The token contract address the limit applies to.
+    /// - `daily_limit` — Maximum cumulative spend per ledger day, in token base
+    ///   units. `0` removes the limit.
+    ///
+    /// # Errors
+    /// - [`PaymentError::Unauthorized`] if the admin multi-sig check fails.
+    pub fn set_payer_spend_limit(
+        env: Env,
+        admins: Vec<Address>,
+        payer: Address,
+        token: Address,
+        daily_limit: i128,
+    ) -> Result<(), PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        helper::require_multi_admin(&env, admins)?;
+        if daily_limit < 0 {
+            return Err(PaymentError::InvalidInput);
+        }
+        storage::set_payer_spend_limit(&env, &payer, &token, daily_limit);
+        env.events().publish(
+            (String::from_str(&env, "payer_spend_limit_set"),),
+            (payer, token, daily_limit),
+        );
+        Ok(())
+    }
+
+    /// Return the payer's cumulative spend for the current ledger day.
+    ///
+    /// The counter resets automatically at midnight (UTC) based on the ledger
+    /// timestamp, so a stale counter from a previous day reads as `0`.
+    pub fn get_payer_spend(env: Env, payer: Address, token: Address) -> i128 {
+        storage::bump_instance_ttl(&env);
+        let today = env.ledger().timestamp() / 86_400;
+        storage::get_payer_spend(&env, &payer, &token, today)
     }
 
     /// Deactivate a merchant, preventing new payments from being processed.
@@ -1013,6 +1075,18 @@ impl PaymentContract {
         if !merchant.active {
             return Err(PaymentError::MerchantInactive);
         }
+        // MISC-047: enforce optional per-payer daily spend limit before recording.
+        let today = now / 86_400;
+        let limit = storage::get_payer_spend_limit(&env, &payer, &order.token);
+        if limit > 0 {
+            let spent = storage::get_payer_spend(&env, &payer, &order.token, today);
+            let new_total = spent
+                .checked_add(order.amount)
+                .ok_or(PaymentError::ArithmeticError)?;
+            if new_total > limit {
+                return Err(PaymentError::SpendLimitExceeded);
+            }
+        }
         let stored_key = merchant
             .signing_public_key
             .unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32]));
@@ -1039,6 +1113,7 @@ impl PaymentContract {
         storage::push_payer_payment_id(&env, &payer, &order.order_id);
         storage::push_global_payment_id(&env, &order.order_id);
         storage::increment_payment_stats(&env, order.amount)?;
+        storage::add_payer_spend(&env, &payer, &order.token, today, order.amount)?;
 
         // ── Re-entrancy model (SC-011) ───────────────────────────────────────
         // All state mutations (payment record, index updates, stats) are

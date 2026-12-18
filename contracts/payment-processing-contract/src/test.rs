@@ -4100,3 +4100,126 @@ fn test_payment_non_allowlisted_token_accepted_after_allowlist_explicitly_disabl
     );
     assert_ne!(result, Err(Ok(PaymentError::TokenNotAllowed)));
 }
+
+// ── #378: per-payer daily spend limit tests ───────────────────────────────────
+
+#[test]
+fn test_payer_spend_limit_enforced() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 10_000);
+
+    // Daily limit of 1500: a 1000 payment succeeds, a second 1000 payment exceeds it.
+    client.set_payer_spend_limit(&admins(&env, &admin), &payer, &token, &1500);
+
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+    let order1 = make_order(&env, &merchant, &payer, &token);
+    let (_pk1, sig1) = sign_order(&env, &order1);
+    client.process_payment_with_signature(&payer, &order1, &sig1, &zero_key(&env));
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+
+    let mut order2 = make_order(&env, &merchant, &payer, &token);
+    order2.order_id = bytes(&env, "ORDER_002");
+    let (_pk2, sig2) = sign_order(&env, &order2);
+    assert_eq!(
+        client.try_process_payment_with_signature(&payer, &order2, &sig2, &zero_key(&env)),
+        Err(Ok(PaymentError::SpendLimitExceeded))
+    );
+    // Rejected payment must not increase cumulative spend.
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+}
+
+#[test]
+fn test_payer_spend_limit_resets_at_midnight() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 10_000);
+
+    client.set_payer_spend_limit(&admins(&env, &admin), &payer, &token, &1000);
+
+    // Day 1: spend the full daily limit.
+    env.ledger().with_mut(|l| l.timestamp = 86_000);
+    let order1 = make_order(&env, &merchant, &payer, &token);
+    let (_pk1, sig1) = sign_order(&env, &order1);
+    client.process_payment_with_signature(&payer, &order1, &sig1, &zero_key(&env));
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+
+    // Same day: further payment is rejected.
+    let mut order2 = make_order(&env, &merchant, &payer, &token);
+    order2.order_id = bytes(&env, "ORDER_002");
+    let (_pk2, sig2) = sign_order(&env, &order2);
+    assert_eq!(
+        client.try_process_payment_with_signature(&payer, &order2, &sig2, &zero_key(&env)),
+        Err(Ok(PaymentError::SpendLimitExceeded))
+    );
+
+    // Next day (past midnight): counter resets and payment succeeds again.
+    env.ledger().with_mut(|l| l.timestamp = 86_400 + 100);
+    assert_eq!(client.get_payer_spend(&payer, &token), 0);
+    let mut order3 = make_order(&env, &merchant, &payer, &token);
+    order3.order_id = bytes(&env, "ORDER_003");
+    let (_pk3, sig3) = sign_order(&env, &order3);
+    client.process_payment_with_signature(&payer, &order3, &sig3, &zero_key(&env));
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+}
+
+// ── #384: deactivated merchant re-registration ────────────────────────────────
+
+/// A deactivated merchant address remains in storage, so re-registering the
+/// same address must be rejected with `MerchantAlreadyRegistered`.
+#[test]
+fn test_register_deactivated_merchant_address() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    client.deactivate_merchant(&merchant, &merchant, &None);
+    assert!(!client.get_merchant(&merchant).active);
+
+    assert_eq!(
+        client.try_register_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::MerchantAlreadyRegistered))
+    );
+}

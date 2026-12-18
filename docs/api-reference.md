@@ -1270,9 +1270,50 @@ Time-bucketed payment volume and counts.
   "interval": "day",
   "points": [
     { "bucket": "2024-01-01", "payments": 12, "volume": "24000" }
-  ]
+  ],
+  "meta": {
+    "start": "2024-01-01T00:00:00.000Z",
+    "end": "2024-01-31T23:59:59.999Z",
+    "record_count": 12
+  }
 }
 ```
+
+**Response schema**
+
+| Field             | Type     | Description |
+|---|---|---|
+| `interval`        | `string` | Bucket size used (`hour` \| `day` \| `week` \| `month`) |
+| `points`          | `object[]` | Time buckets: `{ "bucket": string, "payments": number, "volume": string }` |
+| `meta`            | `object` | Response metadata describing the queried range |
+| `meta.start`      | `string` | ISO-8601 start of the queried range |
+| `meta.end`        | `string` | ISO-8601 end of the queried range |
+| `meta.record_count` | `number` | Number of records contributing to the response (`0` when no data exists) |
+
+**Empty-state behavior**
+
+When no data exists in the database for the requested date range, the endpoint
+does **not** return `404`. Instead it signals an empty result so clients can
+distinguish "no data yet" from a bad date range or a broken service:
+
+- `meta.record_count` is `0`, and
+- the response includes `"empty": true` (and `points: []`).
+
+```json
+{
+  "interval": "day",
+  "points": [],
+  "meta": {
+    "start": "2024-01-01T00:00:00.000Z",
+    "end": "2024-01-31T23:59:59.999Z",
+    "record_count": 0
+  },
+  "empty": true
+}
+```
+
+Clients should check `meta.record_count === 0` (or `empty === true`) and render
+an empty-state indicator rather than treating the response as an error.
 
 **Errors**: `400` invalid `interval` or date range.
 
