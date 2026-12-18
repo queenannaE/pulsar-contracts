@@ -55,6 +55,19 @@ take action against good-faith security research that respects this window.
 
 This policy covers the smart contract code in this repository. Issues in third-party dependencies (e.g. `soroban-sdk`) should be reported to their respective maintainers.
 
+## Admin-Controlled Parameter Changes
+
+Several contract parameters — including the cleanup period, multisig expiry, refund
+window, merchant tier, and token allowlist — can be changed by the admin. These
+changes follow a documented governance process covering who may propose a change,
+how it is reviewed, the required multisig approvals, the announcement procedure,
+and the minimum notice period before a change takes effect.
+
+See [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md) for the full parameter change
+proposal process and the proposal template. Security researchers and users should
+consult that document to understand how admin-controlled changes are proposed,
+reviewed, approved, and announced.
+
 The recognition program below covers the off-chain services in this repository as well — see [Bounty scope](#bounty-scope) for the full list of in-scope and out-of-scope targets.
 
 ## Rewards and Recognition

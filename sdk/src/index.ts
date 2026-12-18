@@ -88,3 +88,8 @@ export type {
   IdempotentPaymentResult,
   PaymentSubmitFn,
 } from './idempotency';
+
+// ── Wallet hook ───────────────────────────────────────────────────────────────
+
+export { useWallet } from './useWallet';
+export type { WalletStatus, UseWalletReturn } from './useWallet';

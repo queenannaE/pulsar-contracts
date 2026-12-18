@@ -1039,6 +1039,9 @@ impl PaymentContract {
         storage::push_payer_payment_id(&env, &payer, &order.order_id);
         storage::push_global_payment_id(&env, &order.order_id);
         storage::increment_payment_stats(&env, order.amount)?;
+        // SC-059: `increment_payment_stats` performs the `GlobalStats.total_volume`
+        // update using `checked_add` and propagates `PaymentError::ArithmeticError`
+        // on overflow, so the `?` above aborts the whole payment atomically.
 
         // ── Re-entrancy model (SC-011) ───────────────────────────────────────
         // All state mutations (payment record, index updates, stats) are

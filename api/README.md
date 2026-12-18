@@ -26,6 +26,10 @@ export SOURCE_SECRET_KEY=<secret_key_with_funds>
 npm start
 ```
 
+### Running in isolation
+
+The API can be run on its own without the rest of the stack. Make sure `CONTRACT_ID`, `STELLAR_NETWORK`, `STELLAR_RPC_URL` and `SOURCE_SECRET_KEY` are set (see [Configuration](#configuration) above), then start the server with `npm start` or `npm run dev`. For per-service commands, example `.env` values and troubleshooting tips, see the [Running Services Individually](../docs/DEVELOPMENT.md#running-services-individually) section of `docs/DEVELOPMENT.md`.
+
 Development mode (auto-restart):
 
 ```bash

@@ -592,6 +592,32 @@ jobs:
             exit 1
           fi
 
+  # FE-055: useWallet logic lives in a single shared source (sdk/src/useWallet.ts).
+  # Fail CI if a duplicate `useWallet` implementation is reintroduced in the
+  # frontend or dashboard apps, so wallet behaviour cannot silently diverge.
+  wallet-hook-dedup:
+    name: Wallet hook not duplicated
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fail if useWallet is re-implemented outside sdk/src/useWallet.ts
+        run: |
+          set -euo pipefail
+          if [ ! -f sdk/src/useWallet.ts ]; then
+            echo "::error::sdk/src/useWallet.ts is missing — the shared wallet hook must live in the SDK."
+            exit 1
+          fi
+          MATCHES=$(grep -rnE 'export[[:space:]]+(async[[:space:]]+)?(function|const)[[:space:]]+useWallet\b' \
+            frontend dashboard --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' \
+            --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build || true)
+          if [ -n "$MATCHES" ]; then
+            echo "::error::Duplicate useWallet implementation found outside sdk/src/useWallet.ts. Import the shared hook from the SDK instead (see issue FE-055)."
+            echo "$MATCHES"
+            exit 1
+          fi
+          echo "No duplicated useWallet implementations found."
+
   # FE-050: frontend/src/contract.ts is generated from the contract ABI via
   # `stellar contract bindings typescript` (see frontend/README.md). Fail CI
   # if the committed file has drifted from what the ABI would generate, so

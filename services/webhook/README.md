@@ -12,6 +12,19 @@ npm run dev             # development
 npm run build && npm start  # production
 ```
 
+## Running in isolation
+
+You can run just the webhook service without starting the rest of the stack. See the [Running Services Individually](../../docs/DEVELOPMENT.md#running-services-individually) section of `docs/DEVELOPMENT.md` for the full guide.
+
+Required environment variables (example values):
+
+```bash
+CONTRACT_ID=CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+PORT=3001
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/pulsar
+RPC_URL=https://soroban-testnet.stellar.org
+```
+
 ## API
 
 All endpoints accept JSON request bodies up to **64kb**. Requests with a larger body are rejected with HTTP `413 Payload Too Large`.

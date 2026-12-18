@@ -10,6 +10,7 @@ This guide provides instructions for setting up a development environment and wo
 - [Testing](#testing)
 - [Local Network](#local-network)
 - [Docker Compose Health Checks](#docker-compose-health-checks)
+- [Running Services Individually](#running-services-individually)
 - [Environment Seeding](#environment-seeding)
 - [Debugging](#debugging)
 - [Common Tasks](#common-tasks)
@@ -297,6 +298,226 @@ docker compose logs -f postgres indexer webhook
 ```
 
 A healthy stack shows `(healthy)` next to each service in `docker compose ps`. Services still starting show `(health: starting)`, and failing checks show `(unhealthy)`.
+
+## Running Services Individually
+
+When you are only working on one part of the system, you do not need to bring up the
+entire Docker Compose stack. Each service can be started on its own against a local
+PostgreSQL instance (or the local Stellar network for the indexer).
+
+> **Tip:** Start PostgreSQL first if the service needs a database:
+>
+> ```bash
+> docker compose up -d postgres
+> ```
+
+### Indexer
+
+The indexer watches the Stellar network for contract events and writes them to
+PostgreSQL.
+
+```bash
+# From the repository root
+cd services/indexer
+cp .env.example .env   # then edit values as needed
+cargo run
+```
+
+| Variable          | Required | Example                                  | Description                                   |
+| ----------------- | -------- | ---------------------------------------- | --------------------------------------------- |
+| `DATABASE_URL`    | Yes      | `postgres://pulsar:pulsar@localhost:5432/pulsar` | PostgreSQL connection string          |
+| `RPC_URL`         | Yes      | `http://localhost:8000/soroban/rpc`      | Soroban RPC endpoint (local or testnet)       |
+| `CONTRACT_ID`     | Yes      | `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4` | Contract to index |
+| `START_LEDGER`    | No       | `0`                                      | Ledger to start indexing from                 |
+| `POLL_INTERVAL_MS`| No       | `5000`                                   | Polling interval in milliseconds              |
+| `PORT`            | No       | `3001`                                   | Health endpoint port                          |
+
+Example `.env`:
+
+```dotenv
+DATABASE_URL=postgres://pulsar:pulsar@localhost:5432/pulsar
+RPC_URL=http://localhost:8000/soroban/rpc
+CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4
+START_LEDGER=0
+POLL_INTERVAL_MS=5000
+PORT=3001
+```
+
+Verify it is running:
+
+```bash
+curl -f http://localhost:3001/health
+```
+
+### Analytics Service
+
+The analytics service aggregates indexed payment data and serves reporting queries.
+
+```bash
+cd services/analytics
+cp .env.example .env
+cargo run
+```
+
+| Variable       | Required | Example                                          | Description                          |
+| -------------- | -------- | ------------------------------------------------ | ------------------------------------ |
+| `DATABASE_URL` | Yes      | `postgres://pulsar:pulsar@localhost:5432/pulsar` | PostgreSQL connection string         |
+| `PORT`         | No       | `3003`                                           | HTTP port for the analytics service  |
+| `LOG_LEVEL`    | No       | `info`                                           | Log verbosity (`debug`, `info`, `warn`) |
+
+Example `.env`:
+
+```dotenv
+DATABASE_URL=postgres://pulsar:pulsar@localhost:5432/pulsar
+PORT=3003
+LOG_LEVEL=info
+```
+
+### Webhook Service
+
+The webhook service delivers payment events to registered merchant webhook URLs.
+
+```bash
+cd services/webhook
+cp .env.example .env
+cargo run
+```
+
+| Variable          | Required | Example                                          | Description                              |
+| ----------------- | -------- | ------------------------------------------------ | ---------------------------------------- |
+| `DATABASE_URL`    | Yes      | `postgres://pulsar:pulsar@localhost:5432/pulsar` | PostgreSQL connection string             |
+| `RPC_URL`         | Yes      | `http://localhost:8000/soroban/rpc`              | Soroban RPC endpoint                     |
+| `CONTRACT_ID`     | Yes      | `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4` | Contract to listen to           |
+| `PORT`            | No       | `3002`                                           | Health endpoint port                     |
+| `RETRY_ATTEMPTS`  | No       | `3`                                              | Delivery retry attempts per webhook      |
+
+Example `.env`:
+
+```dotenv
+DATABASE_URL=postgres://pulsar:pulsar@localhost:5432/pulsar
+RPC_URL=http://localhost:8000/soroban/rpc
+CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4
+PORT=3002
+RETRY_ATTEMPTS=3
+```
+
+Verify it is running:
+
+```bash
+curl -f http://localhost:3002/health
+```
+
+### REST API
+
+The REST API exposes read endpoints over the indexed data.
+
+```bash
+cd services/api
+cp .env.example .env
+cargo run
+```
+
+| Variable       | Required | Example                                          | Description                     |
+| -------------- | -------- | ------------------------------------------------ | ------------------------------- |
+| `DATABASE_URL` | Yes      | `postgres://pulsar:pulsar@localhost:5432/pulsar` | PostgreSQL connection string    |
+| `PORT`         | No       | `3000`                                           | HTTP port for the API           |
+| `CORS_ORIGIN`  | No       | `*`                                              | Allowed CORS origin             |
+
+Example `.env`:
+
+```dotenv
+DATABASE_URL=postgres://pulsar:pulsar@localhost:5432/pulsar
+PORT=3000
+CORS_ORIGIN=*
+```
+
+### Contract Tests
+
+Contract tests run entirely in-process and do not require PostgreSQL, Docker, or a
+running network.
+
+```bash
+cd contracts/payment-processing-contract
+
+# Run the full contract test suite
+cargo test
+
+# Run a single test
+cargo test test_register_merchant_success
+
+# Run with output
+cargo test -- --nocapture
+```
+
+| Variable         | Required | Example | Description                                              |
+| ---------------- | -------- | ------- | -------------------------------------------------------- |
+| `RUST_BACKTRACE` | No       | `1`     | Show backtraces on test failure                          |
+| `RUST_LOG`       | No       | `debug` | Enable verbose logging from the Soroban SDK test harness |
+
+Example `.env` (optional, for debugging):
+
+```dotenv
+RUST_BACKTRACE=1
+RUST_LOG=debug
+```
+
+### Troubleshooting FAQ
+
+**`error: failed to connect to database: Connection refused` / `database not running`**
+
+The service cannot reach PostgreSQL. Confirm the container is up and healthy:
+
+```bash
+docker compose up -d postgres
+docker compose ps postgres        # should show (healthy)
+```
+
+Then verify `DATABASE_URL` in your `.env` points at `localhost:5432` (not the
+Docker service name `postgres`, which only resolves inside the Compose network).
+
+**`missing RPC_URL` / `invalid RPC endpoint` / `failed to fetch ledger`**
+
+The indexer and webhook service require a reachable Soroban RPC endpoint. For a
+local network, start it and confirm the URL:
+
+```bash
+stellar network container start local
+curl -f http://localhost:8000/soroban/rpc
+```
+
+For testnet, use `RPC_URL=https://soroban-testnet.stellar.org`.
+
+**`CONTRACT_ID is not set` / `invalid contract ID`**
+
+Set `CONTRACT_ID` to a valid contract ID starting with `C` (56 characters). Deploy
+the contract first (see [Deploy Contract](#deploy-contract)) or copy the ID from
+`config/local.toml`.
+
+**`Address already in use`**
+
+Another process (often a previously started service or a Compose container) is
+bound to the port. Find and stop it, or change `PORT` in your `.env`:
+
+```bash
+lsof -i :3001
+docker compose down
+```
+
+**`relation "payments" does not exist` / missing tables**
+
+The database schema has not been applied. Run the migrations against your local
+database:
+
+```bash
+docker compose up -d postgres
+# apply migrations (see services/*/migrations or scripts/)
+bash scripts/seed.sh config/local.toml
+```
+
+**Service starts but `/health` never returns `200 OK`**
+
+Check the service logs for the underlying error (`RUST_LOG=debug cargo run`), and
+confirm all required variables from the table above are present in `.env`.
 
 ## Environment Seeding
 
