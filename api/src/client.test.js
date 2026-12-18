@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * Tests for request cancellation in the Pulsar API client.
  * Run with: node --test api/src/client.test.js

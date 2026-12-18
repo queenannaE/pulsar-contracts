@@ -198,6 +198,7 @@ Every event delivers a `POST` to the registered URL with this JSON body:
 | `multisig_initiated` | A multisig payment was initiated |
 | `multisig_signed` | A signer signed a multisig payment |
 | `multisig_executed` | A multisig payment was executed |
+| `merchant_tier_changed` | A merchant's KYC tier was changed by an admin |
 | `webhook_test` | A synthetic test event sent via `POST /webhooks/test` |
 
 ### `data` payload schema

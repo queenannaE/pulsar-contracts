@@ -106,7 +106,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check license headers
+      - name: Check license headers (Rust, TypeScript, JavaScript)
         run: bash scripts/check-license-headers.sh
 
       - name: Clippy

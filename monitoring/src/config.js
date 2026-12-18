@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * config.js — Runtime configuration for the Pulsar contract monitor.
  *

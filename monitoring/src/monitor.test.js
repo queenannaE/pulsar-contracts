@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * monitor.test.js — Unit tests for the Pulsar contract monitor.
  *

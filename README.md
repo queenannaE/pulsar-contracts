@@ -781,6 +781,7 @@ The contract implements a **hybrid analytics approach**:
 | `admin_transferred` | `transfer_admin` — payload: `(current_admin, new_admin)` |
 | `merchant_registered` | `register_merchant` |
 | `merchant_deactivated` | `deactivate_merchant` — payload: `(merchant_address, caller)` |
+| `merchant_tier_changed` | `set_merchant_tier` — payload: `(merchant_address, old_tier, new_tier, changed_by)` |
 | `payment_processed` | `process_payment_with_signature` |
 | `refund_initiated` | `initiate_refund` |
 | `refund_approved` | `approve_refund` |

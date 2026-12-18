@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 import express from "express";
 import crypto from "crypto";
 import { registerWebhook, getWebhook, deleteWebhook } from "./store";

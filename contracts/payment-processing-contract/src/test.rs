@@ -2373,6 +2373,82 @@ fn test_multisig_payment_expiry() {
     assert_eq!(client.try_execute_multisig_payment(&signer1, &bytes(&env, "MS_EXPIRY")), Err(Ok(PaymentError::PaymentExpired)));
 }
 
+/// Builds a 2-of-2 multisig payment (`MS_EXP_*`) expiring at the default
+/// 24 h window and returns the participants.
+fn setup_two_signer_multisig(
+    env: &Env,
+    client: &PaymentContractClient,
+    id: &str,
+) -> (Address, Address) {
+    let admin = Address::generate(env);
+    let merchant = Address::generate(env);
+    let signer1 = Address::generate(env);
+    let signer2 = Address::generate(env);
+    let token = create_token(env, &admin);
+    client.set_admin(&admins(env, &admin), &1);
+    client.register_merchant(&merchant, &str(env, "Store"), &str(env, "desc"), &str(env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(env, &token, &signer1, 5000);
+    let order = PaymentOrder {
+        order_id: bytes(env, id),
+        merchant_address: merchant.clone(),
+        payer: signer1.clone(),
+        token: token.clone(),
+        amount: 1000,
+        description: str(env, "Multisig expiry"),
+        expires_at: 0,
+    };
+    let mut signers = Vec::new(env);
+    signers.push_back(signer1.clone());
+    signers.push_back(signer2.clone());
+    env.ledger().set_timestamp(1_000);
+    client.initiate_multisig_payment(&signer1, &bytes(env, id), &order, &signers);
+    (signer1, signer2)
+}
+
+// T-040: a signer cannot add a signature once the payment has expired, even
+// if other signers already signed before expiry.
+#[test]
+fn test_sign_multisig_after_expiry_rejected() {
+    let (env, client) = setup();
+    let (signer1, signer2) = setup_two_signer_multisig(&env, &client, "MS_EXP_SIGN");
+    let id = bytes(&env, "MS_EXP_SIGN");
+
+    // A signature before expiry is accepted.
+    client.sign_multisig_payment(&signer1, &id);
+
+    // Advance the ledger past `expires_at` (created at 1_000 + 86_400 s window).
+    env.ledger().set_timestamp(1_000 + 86_400 + 1);
+
+    assert_eq!(
+        client.try_sign_multisig_payment(&signer2, &id),
+        Err(Ok(PaymentError::PaymentExpired))
+    );
+}
+
+// T-040: execution is rejected after expiry even when every required signer
+// signed before the deadline (threshold met but never executed).
+#[test]
+fn test_execute_multisig_after_expiry_rejected_when_threshold_met() {
+    let (env, client) = setup();
+    let (signer1, signer2) = setup_two_signer_multisig(&env, &client, "MS_EXP_EXEC");
+    let id = bytes(&env, "MS_EXP_EXEC");
+
+    client.sign_multisig_payment(&signer1, &id);
+    client.sign_multisig_payment(&signer2, &id);
+
+    env.ledger().set_timestamp(1_000 + 86_400 + 1);
+
+    assert_eq!(
+        client.try_execute_multisig_payment(&signer1, &id),
+        Err(Ok(PaymentError::PaymentExpired))
+    );
+    // Expired payments stay rejected on every later attempt.
+    assert_eq!(
+        client.try_execute_multisig_payment(&signer2, &id),
+        Err(Ok(PaymentError::PaymentExpired))
+    );
+}
+
 // ── Subscription tests ────────────────────────────────────────────────────────
 
 fn make_plan(env: &Env, token: &Address) -> SubscriptionPlan {

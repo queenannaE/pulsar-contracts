@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * Pulsar API client with AbortController-based request cancellation.
  *

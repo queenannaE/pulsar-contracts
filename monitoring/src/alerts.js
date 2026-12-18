@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * alerts.js — Alert dispatcher for the Pulsar contract monitor.
  *

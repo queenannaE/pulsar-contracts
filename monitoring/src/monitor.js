@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * monitor.js — Stellar Horizon event stream listener for the Pulsar
  * payment-processing contract.
@@ -118,6 +119,7 @@ let cursor = "now";
  *   - "multisig_executed"
  *   - "merchant_registered"
  *   - "merchant_deactivated"
+ *   - "merchant_tier_changed"
  *   - "admin_set"
  *
  * @param {object} event  Raw Horizon contract event record.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 require('dotenv').config();
 const { SorobanRpc, Networks } = require('@stellar/stellar-sdk');
 const { Pool } = require('pg');

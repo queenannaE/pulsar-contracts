@@ -515,7 +515,10 @@ impl PaymentContract {
     /// - [`PaymentError::MerchantNotFound`] if the merchant does not exist.
     ///
     /// # Events
-    /// Emits `merchant_tier_set` with payload `(merchant_address, tier)`.
+    /// Emits `merchant_tier_changed` (SC-056) with topic
+    /// `("merchant_tier_changed",)` and payload
+    /// `(merchant_address, old_tier, new_tier, changed_by)`, where `changed_by`
+    /// is the first (submitting) admin of the authorising quorum.
     pub fn set_merchant_tier(
         env: Env,
         admins: Vec<Address>,
@@ -524,14 +527,16 @@ impl PaymentContract {
     ) -> Result<(), PaymentError> {
         storage::bump_instance_ttl(&env);
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        let changed_by = admins.get(0).ok_or(PaymentError::Unauthorized)?;
         helper::require_multi_admin(&env, admins)?;
         let mut merchant = storage::get_merchant(&env, &merchant_address)
             .ok_or(PaymentError::MerchantNotFound)?;
+        let old_tier = merchant.tier.clone();
         merchant.tier = tier.clone();
         storage::save_merchant(&env, &merchant);
         env.events().publish(
-            (String::from_str(&env, "merchant_tier_set"),),
-            (merchant_address, tier),
+            (String::from_str(&env, "merchant_tier_changed"),),
+            (merchant_address, old_tier, tier, changed_by),
         );
         Ok(())
     }

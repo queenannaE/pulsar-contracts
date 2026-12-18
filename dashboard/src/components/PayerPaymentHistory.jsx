@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 import React, { useEffect, useState, useCallback } from 'react';
 import './PayerPaymentHistory.css';
 

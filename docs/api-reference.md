@@ -749,6 +749,19 @@ Emitted by `deactivate_merchant`.
 
 ---
 
+### `merchant_tier_changed`
+
+Emitted by `set_merchant_tier` (SC-056).
+
+| Field              | Type           |
+|---|---|
+| `merchant_address` | `Address`      |
+| `old_tier`         | `MerchantTier` |
+| `new_tier`         | `MerchantTier` |
+| `changed_by`       | `Address`      |
+
+---
+
 ### `payment_processed`
 
 Emitted by `process_payment_with_signature`.

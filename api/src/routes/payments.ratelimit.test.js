@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 const request = require('supertest');
 
 // Use a low limit so the test runs quickly.

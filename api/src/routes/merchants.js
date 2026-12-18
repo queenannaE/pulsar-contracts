@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 import { Router } from "express";
 import { nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { invoke, view, validateStellarAddress } from "../contractClient.js";
