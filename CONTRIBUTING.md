@@ -263,6 +263,38 @@ git tag v1
 - Reference any related issues with `Closes #<issue>`.
 - All CI checks must pass before merging.
 
+### PR Size Guidance
+
+Large pull requests are hard to review and slow down the merge process. As a
+rule of thumb, **keep PRs under 400 changed lines** (additions + deletions).
+If a change is larger, split it into smaller, logically independent PRs that
+can be reviewed and merged in sequence.
+
+Every PR is automatically labelled by the PR size labeler workflow
+(`.github/workflows/pr-size-labeler.yml`) based on its total changed lines:
+
+| Label | Changed lines |
+|---|---|
+| `size/small` | 1–100 |
+| `size/medium` | 101–250 |
+| `size/large` | 251–400 |
+| `size/xl` | 401+ |
+
+PRs larger than **400 changed lines** receive an automated warning comment
+asking the author to consider splitting the change. The warning is advisory —
+it does not block merging — but reviewers may request a split before
+approving.
+
+### Automatic Reviewer Assignment
+
+Reviewers are assigned automatically based on the paths touched by a PR via
+[`.github/CODEOWNERS`](.github/CODEOWNERS). When you open a PR, GitHub requests
+a review from the code owner(s) of the changed files. If your change spans
+areas owned by different people, each of them will be requested. Keep this in
+mind when scoping PRs: a focused PR touching one area is reviewed faster than
+one that crosses many ownership boundaries.
+=======
+
 ## Reporting Issues
 
 Open a GitHub Issue with:

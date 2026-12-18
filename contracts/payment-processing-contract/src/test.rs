@@ -20,6 +20,7 @@ use crate::{
         SortOrder, StatusFilter, SubscriptionPlan,
     },
     PaymentContract, PaymentContractClient, MAX_CLEANUP_PERIOD, MIN_CLEANUP_PERIOD,
+    MIN_MULTISIG_EXPIRY,
 };
 
 use soroban_sdk::xdr::ToXdr;
@@ -2352,6 +2353,41 @@ fn test_initiate_multisig_merchant_not_found_fails() {
         client.try_initiate_multisig_payment(&signer1, &bytes(&env, "MS_NOMERCHANT"), &order, &signers),
         Err(Ok(PaymentError::MerchantNotFound))
     );
+}
+
+/// SC-060: Setting the default multisig expiry to 0 would make every multisig
+/// payment expire immediately, so it must be rejected with `InvalidInput`.
+#[test]
+fn test_set_default_multisig_expiry_zero_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_default_multisig_expiry(&admins(&env, &admin), &0),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-060: A multisig expiry one second below `MIN_MULTISIG_EXPIRY` must be
+/// rejected with `InvalidInput`.
+#[test]
+fn test_set_default_multisig_expiry_below_min_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_default_multisig_expiry(&admins(&env, &admin), &(MIN_MULTISIG_EXPIRY - 1)),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-060: `MIN_MULTISIG_EXPIRY` is an inclusive lower bound and must be accepted.
+#[test]
+fn test_set_default_multisig_expiry_at_min_accepted() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.set_default_multisig_expiry(&admins(&env, &admin), &MIN_MULTISIG_EXPIRY);
 }
 
 #[test]

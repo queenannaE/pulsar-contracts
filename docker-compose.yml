@@ -131,6 +131,29 @@ services:
     stdin_open: true
     tty: true
 
+  # One-command teardown of seeded local data (issue #396)
+  # Usage: docker-compose run --rm seed-clean
+  seed-clean:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    container_name: pulsar-seed-clean
+    volumes:
+      - .:/workspace
+    working_dir: /workspace
+    environment:
+      - STELLAR_NETWORK_PASSPHRASE=Standalone Network ; February 2017
+      - STELLAR_RPC_URL=http://stellar-local:8000/soroban/rpc
+      - STELLAR_HORIZON_URL=http://stellar-local:8000
+      - DATABASE_URL=postgres://${POSTGRES_USER:-pulsar}:${POSTGRES_PASSWORD:-pulsar}@postgres:5432/${POSTGRES_DB:-pulsar}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      stellar-local:
+        condition: service_healthy
+    entrypoint: ["bash", "scripts/teardown.sh"]
+    restart: "no"
+
   # Monitoring service for the Pulsar contract
   monitoring:
     build:

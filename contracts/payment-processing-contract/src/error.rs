@@ -52,7 +52,9 @@ pub enum PaymentError {
     // General
     /// Generic invalid input. Also returned by `set_cleanup_period` when the
     /// requested period is outside the allowed range
-    /// (`MIN_CLEANUP_PERIOD..=MAX_CLEANUP_PERIOD`).
+    /// (`MIN_CLEANUP_PERIOD..=MAX_CLEANUP_PERIOD`), and by
+    /// `set_default_multisig_expiry` when the requested expiry is below
+    /// `MIN_MULTISIG_EXPIRY` (including 0).
     InvalidInput = 50,
     // StorageError = 51 was removed: the variant was never returned by any
     // code path and only inflated the ABI. See issue SC-009.
