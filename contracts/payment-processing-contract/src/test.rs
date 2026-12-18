@@ -469,6 +469,156 @@ fn test_register_merchant_field_limits() {
     );
 }
 
+/// SEC-022: merchant name, description, and contact_info must be bounded to
+/// prevent storage bloat and excessive WASM execution cost.
+#[test]
+fn test_register_merchant_name_length_limit() {
+    let (env, client) = setup();
+
+    // Exactly 100 bytes must be accepted.
+    let m_ok = Address::generate(&env);
+    client.register_merchant(
+        &m_ok,
+        &str(&env, &"n".repeat(100)),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // 101 bytes must be rejected with InvalidInput.
+    let m_bad = Address::generate(&env);
+    assert_eq!(
+        client.try_register_merchant(
+            &m_bad,
+            &str(&env, &"n".repeat(101)),
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: merchant description must be bounded to 500 bytes.
+#[test]
+fn test_register_merchant_description_length_limit() {
+    let (env, client) = setup();
+
+    // Exactly 500 bytes must be accepted.
+    let m_ok = Address::generate(&env);
+    client.register_merchant(
+        &m_ok,
+        &str(&env, "Store"),
+        &str(&env, &"d".repeat(500)),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // 501 bytes must be rejected with InvalidInput.
+    let m_bad = Address::generate(&env);
+    assert_eq!(
+        client.try_register_merchant(
+            &m_bad,
+            &str(&env, "Store"),
+            &str(&env, &"d".repeat(501)),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: merchant contact_info must be bounded to 200 bytes.
+#[test]
+fn test_register_merchant_contact_length_limit() {
+    let (env, client) = setup();
+
+    // Exactly 200 bytes must be accepted.
+    let m_ok = Address::generate(&env);
+    client.register_merchant(
+        &m_ok,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, &"c".repeat(200)),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // 201 bytes must be rejected with InvalidInput.
+    let m_bad = Address::generate(&env);
+    assert_eq!(
+        client.try_register_merchant(
+            &m_bad,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &str(&env, &"c".repeat(201)),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: update_merchant must enforce the same length limits as registration.
+#[test]
+fn test_update_merchant_length_limits() {
+    let (env, client) = setup();
+    let merchant = Address::generate(&env);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // Values at the exact limits must be accepted.
+    client.update_merchant(
+        &merchant,
+        &str(&env, &"n".repeat(100)),
+        &str(&env, &"d".repeat(500)),
+        &str(&env, &"c".repeat(200)),
+    );
+
+    // Over-length name must be rejected.
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, &"n".repeat(101)),
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Over-length description must be rejected.
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, &"d".repeat(501)),
+            &str(&env, "c@c.com"),
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Over-length contact_info must be rejected.
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &str(&env, &"c".repeat(201)),
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
 #[test]
 fn test_register_contact_info_sanitisation_rejects_control_chars() {
     let (env, client) = setup();

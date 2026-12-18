@@ -107,9 +107,9 @@ Any | Completed | PartiallyRefunded | FullyRefunded
 | Field                | Type                    | Description |
 |---|---|---|
 | `address`            | `Address`               | Merchant Stellar address |
-| `name`               | `String`                | Display name |
-| `description`        | `String`                | Merchant description |
-| `contact_info`       | `String`                | Contact email/URL |
+| `name`               | `String`                | Display name. **Max 100 bytes** (`MAX_MERCHANT_NAME_LEN`) |
+| `description`        | `String`                | Merchant description. **Max 500 bytes** (`MAX_MERCHANT_DESCRIPTION_LEN`) |
+| `contact_info`       | `String`                | Contact email/URL. **Max 200 bytes** (`MAX_MERCHANT_CONTACT_LEN`) |
 | `category`           | `MerchantCategory`      | Business category |
 | `active`             | `bool`                  | Whether the merchant is active |
 | `registered_at`      | `u64`                   | Unix timestamp of registration |
@@ -280,7 +280,12 @@ Registers a new merchant. The caller must be `merchant_address`.
 | `contact_info`     | `String`           |
 | `category`         | `MerchantCategory` |
 
-**Errors**: `MerchantAlreadyRegistered`
+**Field length limits**: `name` is capped at **100 bytes**
+(`MAX_MERCHANT_NAME_LEN`), `description` at **500 bytes**
+(`MAX_MERCHANT_DESCRIPTION_LEN`), and `contact_info` at **200 bytes**
+(`MAX_MERCHANT_CONTACT_LEN`). Exceeding any limit fails with `InvalidInput`.
+
+**Errors**: `MerchantAlreadyRegistered`, `InvalidInput` (field exceeds length limit)
 
 ---
 
