@@ -18,6 +18,7 @@ Pulsar is a comprehensive payment-processing smart contract for the Stellar Soro
 | [Contract ABI (JSON)](docs/contract-abi.json) | Machine-readable ABI for tooling and code generation |
 | [Idempotency Guide](docs/IDEMPOTENCY_GUIDE.md) | Handling network retries and `PaymentAlreadyExists` safely |
 | [Subscription Guide](docs/SUBSCRIPTION_GUIDE.md) | Recurring-payment lifecycle and the off-chain scheduler requirements |
+| [Privacy & GDPR Considerations](docs/PRIVACY.md) | On-chain personal data, controller/processor roles, legal basis, data subject rights, and integrator recommendations |
 
 ---
 
@@ -45,6 +46,7 @@ Pulsar is a comprehensive payment-processing smart contract for the Stellar Soro
 - [Storage Costs](#storage-costs)
 - [Roadmap](#roadmap)
 - [Known Limitations](#known-limitations)
+- [Privacy & GDPR](#privacy--gdpr)
 - [Security](#security)
 - [Contributing](#contributing)
 - [Code of Conduct](#code-of-conduct)
@@ -1006,6 +1008,17 @@ pass `null` for both bounds receive the same cached all-time result as before.
 
 This limitation note will be removed once SC-003 is confirmed resolved across
 all tracked deployments.
+
+---
+
+## Privacy & GDPR
+
+Stellar public key addresses stored by the contract (payer, merchant) may be
+linkable to natural persons depending on jurisdiction. See
+[docs/PRIVACY.md](docs/PRIVACY.md) for what personal data is stored on-chain,
+the data controller/processor roles, the legal basis for processing, data
+subject rights, the right-to-erasure limitation of immutable on-chain data,
+and recommendations for integrators.
 
 ---
 
