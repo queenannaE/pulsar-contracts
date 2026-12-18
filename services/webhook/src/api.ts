@@ -351,6 +351,48 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
     });
   });
 
+  // ── DLQ replay audit trail ─────────────────────────────────────────────────
+  //
+  // Append-only in-memory audit log of replay operations, keyed by DLQ entry
+  // ID.  Each record captures who triggered the replay, when, and the outcome.
+  interface ReplayAuditEntry {
+    entryId: string;
+    operator: string;
+    timestamp: string;
+    outcome: "success" | "failure";
+    error?: string;
+  }
+
+  const replayAuditLog: ReplayAuditEntry[] = [];
+
+  function resolveOperator(req: express.Request): string {
+    const apiKey = req.header("X-API-Key") ?? req.header("x-api-key");
+    if (apiKey && apiKey.trim()) {
+      return `api-key:${apiKey.trim()}`;
+    }
+    const forwarded = req.header("X-Forwarded-For");
+    if (forwarded && forwarded.trim()) {
+      return forwarded.split(",")[0].trim();
+    }
+    return req.ip ?? req.socket?.remoteAddress ?? "unknown";
+  }
+
+  function recordReplayAudit(record: ReplayAuditEntry): void {
+    replayAuditLog.push(record);
+    console.log(
+      JSON.stringify({
+        level: "info",
+        service: "webhook",
+        audit: "dlq_replay",
+        ...record,
+      })
+    );
+  }
+
+  function getReplayAudit(entryId: string): ReplayAuditEntry[] {
+    return replayAuditLog.filter((r) => r.entryId === entryId);
+  }
+
   // GET /admin/dlq/:id — inspect a single DLQ entry
   router.get("/admin/dlq/:id", (req, res, next) => {
     const entry = dlq.getEntry(req.params.id);
@@ -358,7 +400,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;
     }
-    res.json(entry);
+    res.json({ ...entry, replayAudit: getReplayAudit(req.params.id) });
   });
 
   // POST /admin/dlq/:id/replay — replay a single DLQ entry
@@ -373,17 +415,32 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
       return;
     }
 
+    const operator = resolveOperator(req);
     dlq.markReplayAttempt(req.params.id);
 
     try {
       await deliver(entry.url, entry.payload);
       dlq.remove(req.params.id);
-      logRequest(req, "DLQ entry replayed", { id: req.params.id });
+      recordReplayAudit({
+        entryId: req.params.id,
+        operator,
+        timestamp: new Date().toISOString(),
+        outcome: "success",
+      });
+      logRequest(req, "DLQ entry replayed", { id: req.params.id, operator });
       res
         .status(200)
         .json({ success: true, message: `Entry ${req.params.id} replayed and removed from DLQ.` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      recordReplayAudit({
+        entryId: req.params.id,
+        operator,
+        timestamp: new Date().toISOString(),
+        outcome: "failure",
+        error: message,
+      });
+      logRequest(req, "DLQ entry replay failed", { id: req.params.id, operator, error: message });
       next(new ApiError("DELIVERY_FAILED", message, 502));
     }
   });

@@ -35,6 +35,42 @@ CREATE TABLE IF NOT EXISTS webhooks (
 );
 `;
 
+const CREATE_REPLAY_AUDIT_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS dlq_replay_audit (
+  id BIGSERIAL PRIMARY KEY,
+  dlq_entry_id TEXT NOT NULL,
+  operator_identifier TEXT NOT NULL,
+  operator_type TEXT NOT NULL,
+  timestamp BIGINT NOT NULL,
+  outcome TEXT NOT NULL,
+  error_message TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dlq_replay_audit_entry
+  ON dlq_replay_audit (dlq_entry_id, timestamp);
+`;
+
+export type ReplayOperatorType = 'ip' | 'api_key';
+export type ReplayOutcome = 'success' | 'failure';
+
+export interface ReplayAuditEntry {
+  id?: number;
+  dlqEntryId: string;
+  operatorIdentifier: string;
+  operatorType: ReplayOperatorType;
+  timestamp: number;
+  outcome: ReplayOutcome;
+  errorMessage?: string;
+}
+
+export interface InsertReplayAuditInput {
+  dlqEntryId: string;
+  operatorIdentifier: string;
+  operatorType: ReplayOperatorType;
+  outcome: ReplayOutcome;
+  errorMessage?: string;
+  timestamp?: number;
+}
+
 /**
  * Ensures the webhooks table exists and loads all registrations into the
  * in-memory cache. Call once on service startup.
@@ -43,6 +79,7 @@ export async function initStore(): Promise<void> {
   const client: PoolClient = await getPool().connect();
   try {
     await client.query(CREATE_TABLE_SQL);
+    await client.query(CREATE_REPLAY_AUDIT_TABLE_SQL);
     const result = await client.query<{
       merchant_address: string;
       url: string;
@@ -134,4 +171,68 @@ export async function deleteWebhook(merchantAddress: string): Promise<boolean> {
  */
 export function allWebhooks(): WebhookRegistration[] {
   return Array.from(store.values());
+}
+
+/**
+ * Appends a DLQ replay audit entry. The audit table is append-only; entries
+ * are never updated or deleted.
+ */
+export async function insertReplayAudit(
+  input: InsertReplayAuditInput,
+): Promise<ReplayAuditEntry> {
+  const entry: ReplayAuditEntry = {
+    dlqEntryId: input.dlqEntryId,
+    operatorIdentifier: input.operatorIdentifier,
+    operatorType: input.operatorType,
+    timestamp: input.timestamp ?? Date.now(),
+    outcome: input.outcome,
+    errorMessage: input.errorMessage,
+  };
+  const result = await getPool().query<{ id: string }>(
+    `INSERT INTO dlq_replay_audit
+       (dlq_entry_id, operator_identifier, operator_type, timestamp, outcome, error_message)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id`,
+    [
+      entry.dlqEntryId,
+      entry.operatorIdentifier,
+      entry.operatorType,
+      entry.timestamp,
+      entry.outcome,
+      entry.errorMessage ?? null,
+    ],
+  );
+  entry.id = Number(result.rows[0]?.id);
+  return entry;
+}
+
+/**
+ * Returns all replay audit entries for a DLQ entry, ordered by timestamp
+ * (oldest first).
+ */
+export async function listReplayAudit(dlqEntryId: string): Promise<ReplayAuditEntry[]> {
+  const result = await getPool().query<{
+    id: string;
+    dlq_entry_id: string;
+    operator_identifier: string;
+    operator_type: string;
+    timestamp: string;
+    outcome: string;
+    error_message: string | null;
+  }>(
+    `SELECT id, dlq_entry_id, operator_identifier, operator_type, timestamp, outcome, error_message
+     FROM dlq_replay_audit
+     WHERE dlq_entry_id = $1
+     ORDER BY timestamp ASC, id ASC`,
+    [dlqEntryId],
+  );
+  return result.rows.map((row) => ({
+    id: Number(row.id),
+    dlqEntryId: row.dlq_entry_id,
+    operatorIdentifier: row.operator_identifier,
+    operatorType: row.operator_type as ReplayOperatorType,
+    timestamp: Number(row.timestamp),
+    outcome: row.outcome as ReplayOutcome,
+    errorMessage: row.error_message ?? undefined,
+  }));
 }

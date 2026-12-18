@@ -133,6 +133,79 @@ cargo install cargo-tarpaulin
 cargo tarpaulin --out Html --output-dir coverage
 ```
 
+### Mutation Testing
+
+Code coverage alone does not measure test quality — a test suite can have
+high line coverage while still passing when logic is broken. Mutation testing
+(`cargo-mutants`) deliberately introduces small faults ("mutants") into the
+source code and checks whether the tests catch them.
+
+#### Install cargo-mutants
+
+```bash
+cargo install cargo-mutants
+```
+
+#### Run Mutation Tests Locally
+
+```bash
+cd contracts/payment-processing-contract
+cargo mutants
+```
+
+Useful options:
+
+```bash
+# Run only mutants in a specific file
+cargo mutants --file src/payment.rs
+
+# Limit to a subset of tests (faster iteration)
+cargo mutants -- --test-threads=4
+
+# List mutants without running them
+cargo mutants --list
+
+# Write results to a directory for inspection
+cargo mutants --output mutants.out
+```
+
+#### Reading the Results
+
+`cargo-mutants` prints a summary at the end of the run:
+
+- **Mutation score** — the percentage of mutants that were *caught* (i.e. the
+  test suite failed when the mutant was applied). A higher score means stronger
+  tests; aim to keep it high and never let it regress.
+- **Caught mutants** — the tests failed as expected, so the logic is covered.
+- **Surviving mutants** — the tests still passed even though the code was
+  mutated. These indicate gaps in the test suite and should be addressed by
+  adding or strengthening tests.
+- **Unviable mutants** — the mutant failed to compile; these are ignored in the
+  score.
+- **Timeout mutants** — the mutant caused the tests to hang; these count as
+  caught.
+
+Each surviving mutant is reported with its file, line, and the exact mutation
+applied (e.g. `replace < with <=`), making it easy to locate the untested
+branch.
+
+#### Weekly CI Job
+
+Mutation testing is too slow to run on every push, so it runs in a **weekly
+scheduled CI job** (see `.github/workflows/mutation-testing.yml`). The job:
+
+- Installs `cargo-mutants` as part of the CI toolchain
+- Runs `cargo mutants` against `contracts/payment-processing-contract`
+- Publishes the mutation score and the list of surviving mutants as a workflow
+  artifact (`mutants-report`) and in the job summary
+
+You can also trigger it manually from the GitHub Actions tab (**Run workflow**)
+or via the CLI:
+
+```bash
+gh workflow run mutation-testing.yml
+```
+
 ### Load Testing (Concurrent Payments)
 
 The contract must behave correctly under concurrent payment submissions. A load

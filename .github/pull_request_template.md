@@ -18,6 +18,10 @@
 - [ ] If this PR adds, removes, or changes any API route, request schema, or
       response schema, I have updated **docs/api-reference.md** to match the
       current implementation (analytics, webhook registration, DLQ admin, etc.).
+- [ ] If this PR changes the payer dashboard UI (e.g. `PayerDashboard`
+      layout, wallet connection flow, payment history fields, status labels,
+      or refund request flow), I have updated **docs/PAYER_GUIDE.md** (and its
+      annotated screenshots) so the user guide stays in sync with the UI.
 - [ ] New or modified behaviour is covered by tests.
 - [ ] Clippy and `cargo fmt` pass locally.
 - [ ] No new `unwrap()` / `expect()` calls in contract code without justification.

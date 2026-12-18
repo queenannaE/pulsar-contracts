@@ -813,3 +813,87 @@ jobs:
         # Fetch the latest RustSec advisory DB from GitHub so the next
         # on-demand audit run uses current data.
         run: cargo audit --deny warnings --update
+
+  # T-039: Weekly mutation testing with cargo-mutants. Line coverage alone does
+  # not measure test quality — a surviving mutant means a test passed even
+  # though the logic was broken. Runs on the weekly Monday schedule and on
+  # manual dispatch only, so it never blocks normal PR runs.
+  mutation-tests:
+    name: Mutation Tests (cargo-mutants)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Get rustc version
+        id: rustc-version
+        run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-mutants-${{ steps.rustc-version.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mutants-${{ steps.rustc-version.outputs.version }}-
+            ${{ runner.os }}-cargo-mutants-
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Run mutation tests
+        # Non-blocking: a low mutation score is reported, not enforced, so this
+        # job never fails the weekly run. See docs/testing.md for local usage.
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo mutants --all-features --locked --output mutants.out 2>&1 | tee mutants.log
+        working-directory: contracts/payment-processing-contract
+
+      - name: Report mutation score and surviving mutants
+        if: always()
+        run: |
+          OUT=contracts/payment-processing-contract/mutants.out
+          echo "## Mutation Testing Report (cargo-mutants)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$OUT/mutants.json" ]; then
+            TOTAL=$(jq '. | length' "$OUT/mutants.json")
+            CAUGHT=$(jq '[.[] | select(.summary == "CaughtMutant")] | length' "$OUT/mutants.json")
+            MISSED=$(jq '[.[] | select(.summary == "MissedMutant")] | length' "$OUT/mutants.json")
+            TIMEOUT=$(jq '[.[] | select(.summary == "Timeout")] | length' "$OUT/mutants.json")
+            UNVIABLE=$(jq '[.[] | select(.summary == "Unviable")] | length' "$OUT/mutants.json")
+            SCORE=$(awk "BEGIN { if ($TOTAL > 0) printf \"%.1f\", ($CAUGHT / $TOTAL) * 100; else print \"0.0\" }")
+            echo "| Total mutants | ${TOTAL} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Caught | ${CAUGHT} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Missed (surviving) | ${MISSED} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Timeout | ${TIMEOUT} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Unviable | ${UNVIABLE} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Mutation score | ${SCORE}% |" >> "$GITHUB_STEP_SUMMARY"
+            echo "Mutation score: ${SCORE}% (${CAUGHT}/${TOTAL} caught, ${MISSED} surviving)"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### Surviving mutants" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.[] | select(.summary == "MissedMutant") | "\(.scenario.file) \(.scenario.function // "") — \(.scenario.description // "")"' "$OUT/mutants.json" >> "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| Status | ⚠️ mutants.json not found — see mutants.log artifact |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::cargo-mutants did not produce mutants.json; inspect the mutants-output artifact."
+          fi
+
+      - name: Upload mutation testing output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-output
+          path: |
+            contracts/payment-processing-contract/mutants.out/
+            contracts/payment-processing-contract/mutants.log
+          if-no-files-found: ignore
+          retention-days: 30
