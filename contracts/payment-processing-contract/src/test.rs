@@ -987,6 +987,40 @@ fn test_full_refund_flow_with_balance_assertions() {
     assert_eq!(token_client.balance(&merchant), merchant_before - 1000);
 }
 
+/// SC-057: initiating a refund on a payment that is already fully refunded must
+/// be rejected before any RefundRecord is created.
+#[test]
+fn test_initiate_refund_on_fully_refunded_payment_fails() {
+    let (env, client) = setup();
+    let (_admin, merchant, payer, _token) = setup_paid_order(&env, &client);
+
+    // Fully refund the payment.
+    client.initiate_refund(
+        &payer,
+        &bytes(&env, "REFUND_FULL"),
+        &bytes(&env, "ORDER_001"),
+        &1000,
+        &str(&env, "Full refund"),
+    );
+    client.approve_refund(&merchant, &bytes(&env, "REFUND_FULL"), &None);
+    client.execute_refund(&merchant, &bytes(&env, "REFUND_FULL"));
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::FullyRefunded);
+
+    // A further refund initiation must be rejected.
+    assert_eq!(
+        client.try_initiate_refund(
+            &payer,
+            &bytes(&env, "REFUND_EXTRA"),
+            &bytes(&env, "ORDER_001"),
+            &100,
+            &str(&env, "Extra refund"),
+        ),
+        Err(Ok(PaymentError::PaymentFullyRefunded))
+    );
+}
+
 #[test]
 fn test_refund_reason_length_limit() {
     let (env, client) = setup();

@@ -3,7 +3,7 @@
  * { "error": { "code": string, "message": string, "requestId"?: string } }
  */
 import { randomUUID } from "node:crypto";
-import { ContractError } from "../contractClient.js";
+import { ContractError, ContractTimeoutError } from "../contractClient.js";
 
 // Map known contract error codes to HTTP status codes
 const CONTRACT_ERROR_STATUS = {
@@ -76,6 +76,16 @@ function buildErrorBody(code, message, requestId) {
 export function errorMiddleware(err, req, res, _next) {
   const requestId = resolveRequestId(req);
   const isProduction = process.env.NODE_ENV === "production";
+
+  if (
+    err instanceof ContractTimeoutError ||
+    (err && err.code === "RpcTimeout")
+  ) {
+    const message = err.message || "Soroban RPC request timed out";
+    return res
+      .status(504)
+      .json(buildErrorBody("GatewayTimeout", message, requestId));
+  }
 
   if (err instanceof ContractError) {
     const match = Object.entries(CONTRACT_ERROR_STATUS).find(([name]) =>

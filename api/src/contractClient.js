@@ -8,6 +8,7 @@ const CONTRACT_ID = process.env.CONTRACT_ID;
 const NETWORK = process.env.STELLAR_NETWORK || "testnet";
 const RPC_URL = process.env.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 const SOURCE_SECRET = process.env.SOURCE_SECRET_KEY;
+const RPC_TIMEOUT_MS = Number(process.env.SOROBAN_RPC_TIMEOUT_MS) || 30000;
 
 const NETWORK_PASSPHRASE =
   NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
@@ -19,16 +20,42 @@ function server() {
 }
 
 /**
+ * Wrap an RPC promise with a timeout. Rejects with ContractTimeoutError
+ * (status 504) if the call exceeds SOROBAN_RPC_TIMEOUT_MS.
+ */
+export async function withTimeout(promise, label = "rpc") {
+  const startedAt = Date.now();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const elapsed = Date.now() - startedAt;
+      console.error(
+        `[contractClient] RPC timeout after ${elapsed}ms (limit ${RPC_TIMEOUT_MS}ms) for ${label} at ${RPC_URL}`
+      );
+      reject(new ContractTimeoutError(label, elapsed, RPC_URL));
+    }, RPC_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Invoke a read-only (view) contract function.
  */
 export async function view(fn, args = []) {
   const contract = new Contract(CONTRACT_ID);
   const op = contract.call(fn, ...args);
-  const result = await server().simulateTransaction(
-    new TransactionBuilder(await _sourceAccount(), { fee: "100", networkPassphrase: NETWORK_PASSPHRASE })
-      .addOperation(op)
-      .setTimeout(30)
-      .build()
+  const result = await withTimeout(
+    server().simulateTransaction(
+      new TransactionBuilder(await _sourceAccount(), { fee: "100", networkPassphrase: NETWORK_PASSPHRASE })
+        .addOperation(op)
+        .setTimeout(30)
+        .build()
+    ),
+    "simulateTransaction"
   );
   if (rpc.Api.isSimulationError(result)) {
     throw new ContractError(result.error);
@@ -42,7 +69,7 @@ export async function view(fn, args = []) {
 export async function invoke(fn, args = []) {
   const keypair = Keypair.fromSecret(SOURCE_SECRET);
   const contract = new Contract(CONTRACT_ID);
-  const account = await server().getAccount(keypair.publicKey());
+  const account = await withTimeout(server().getAccount(keypair.publicKey()), "getAccount");
   const op = contract.call(fn, ...args);
 
   let tx = new TransactionBuilder(account, { fee: "1000000", networkPassphrase: NETWORK_PASSPHRASE })
@@ -50,20 +77,20 @@ export async function invoke(fn, args = []) {
     .setTimeout(30)
     .build();
 
-  const sim = await server().simulateTransaction(tx);
+  const sim = await withTimeout(server().simulateTransaction(tx), "simulateTransaction");
   if (rpc.Api.isSimulationError(sim)) throw new ContractError(sim.error);
 
   tx = rpc.assembleTransaction(tx, sim).build();
   tx.sign(keypair);
 
-  const sendResult = await server().sendTransaction(tx);
+  const sendResult = await withTimeout(server().sendTransaction(tx), "sendTransaction");
   if (sendResult.status === "ERROR") throw new ContractError(sendResult.errorResult?.result().toString());
 
   // Poll for result
   let getResult;
   for (let i = 0; i < 10; i++) {
     await new Promise((r) => setTimeout(r, 2000));
-    getResult = await server().getTransaction(sendResult.hash);
+    getResult = await withTimeout(server().getTransaction(sendResult.hash), "getTransaction");
     if (getResult.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) break;
   }
   if (getResult.status === rpc.Api.GetTransactionStatus.FAILED) {
@@ -107,7 +134,10 @@ export async function batchInvoke(orders = []) {
 
 async function _sourceAccount() {
   const keypair = SOURCE_SECRET ? Keypair.fromSecret(SOURCE_SECRET) : Keypair.random();
-  return server().getAccount(keypair.publicKey()).catch(() => ({ accountId: () => keypair.publicKey(), sequenceNumber: () => "0", incrementSequenceNumber: () => {} }));
+  return withTimeout(server().getAccount(keypair.publicKey()), "getAccount").catch((err) => {
+    if (err instanceof ContractTimeoutError) throw err;
+    return { accountId: () => keypair.publicKey(), sequenceNumber: () => "0", incrementSequenceNumber: () => {} };
+  });
 }
 
 /**
@@ -128,5 +158,17 @@ export class ContractError extends Error {
   constructor(message) {
     super(message);
     this.name = "ContractError";
+  }
+}
+
+export class ContractTimeoutError extends ContractError {
+  constructor(label, elapsedMs, url) {
+    super(`Soroban RPC timeout after ${elapsedMs}ms for ${label} at ${url}`);
+    this.name = "ContractTimeoutError";
+    this.isTimeout = true;
+    this.status = 504;
+    this.label = label;
+    this.elapsedMs = elapsedMs;
+    this.url = url;
   }
 }
