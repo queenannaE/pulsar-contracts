@@ -116,6 +116,11 @@ jobs:
         run: cargo test --all-features --locked
         working-directory: contracts/payment-processing-contract
 
+      # BE-056: run the multisig-payment-service test suite so the new tests
+      # are enforced in CI.
+      - name: Run multisig-payment-service tests
+        run: cargo test -p multisig-payment-service --locked
+
   # DO-031: Run the Node.js / TypeScript package test suites. This job runs in
   # parallel with the Rust `test` job (no `needs` dependency) and fails if any
   # package's test suite fails (no continue-on-error).
