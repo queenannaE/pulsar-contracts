@@ -156,7 +156,13 @@ jobs:
 
       - name: Run tests
         working-directory: ${{ matrix.package }}
-        run: npm test
+        run: |
+          if [ "${{ matrix.package }}" = "dashboard" ]; then
+            # T-034: run dashboard tests (including RefundManager.test.jsx) non-interactively.
+            npm test -- --watchAll=false
+          else
+            npm test
+          fi
 
       - name: Write test summary
         if: always()
@@ -212,10 +218,15 @@ jobs:
         # Runs only the prop_ prefixed tests from prop_tests.rs with 512 cases.
         # Set PROPTEST_CASES to a higher value to increase coverage in nightly/
         # scheduled runs. See docs/fuzz-and-property-tests.md.
+        # T-033: includes prop_subscription_interval_enforcement.
         run: cargo test prop_ --all-features --locked
         working-directory: contracts/payment-processing-contract
         env:
           PROPTEST_CASES: 512
+
+      - name: Run data-export-service tests
+        # T-036: serialisation format tests (JSON/CSV) for data-export-service.
+        run: cargo test -p data-export-service --locked
 
   build:
     name: Build WASM

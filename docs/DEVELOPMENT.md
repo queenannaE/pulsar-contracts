@@ -49,10 +49,32 @@ bash scripts/seed.sh config/local.toml
 
 ### Prerequisites
 
-- **Rust** (stable) — https://www.rust-lang.org/tools/install
-- **Stellar CLI** — https://developers.stellar.org/docs/tools/stellar-cli
-- **Docker Desktop** — https://www.docker.com/products/docker-desktop
+The following CLI tools are required to build, test, and deploy the contract:
+
+| Tool | Minimum Version | Purpose | Install |
+| --- | --- | --- | --- |
+| `rustup` | 1.27.0 | Rust toolchain manager | https://www.rust-lang.org/tools/install |
+| `cargo` / `rustc` | 1.79.0 (MSRV) | Build and test the contract | https://www.rust-lang.org/tools/install |
+| `node` | 18.0.0 | Run helper scripts (e.g. load tests) | https://nodejs.org/ |
+| `npm` | 9.0.0 | Install Node.js dependencies | https://nodejs.org/ |
+| `stellar` (Stellar CLI) | 21.0.0 | Deploy and invoke contracts | https://developers.stellar.org/docs/tools/stellar-cli |
+
+Optional:
+
+- **Docker Desktop** — https://www.docker.com/products/docker-desktop (required only for the local Stellar network container)
 - **Git** — https://git-scm.com/
+
+> **Note:** `scripts/setup.sh` runs a `check_requirements` function before making any changes. If any required tool is missing or below its minimum version, the script prints the missing/outdated tools and exits non-zero without modifying the environment.
+
+Verify your installations with:
+
+```bash
+rustc --version
+cargo --version
+node --version
+npm --version
+stellar --version
+```
 
 ### Installation
 
