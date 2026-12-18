@@ -256,6 +256,68 @@ git tag test
 git tag v1
 ```
 
+## Recognizing Contributors
+
+Pulsar uses the [all-contributors](https://allcontributors.org/) bot to
+acknowledge everyone who contributes, no matter how small the contribution.
+Contributors are listed in the [Contributors](README.md#contributors) section
+of the README, which is generated from the `.all-contributorsrc` configuration
+file at the repository root.
+
+### Adding a contributor via the bot
+
+Anyone can request recognition by commenting on a pull request or issue with
+the bot command:
+
+```
+@all-contributors please add @username for code, doc, test
+```
+
+The bot opens a pull request that updates `.all-contributorsrc` and regenerates
+the README table. A maintainer reviews and merges it.
+
+### Adding a contributor locally
+
+You can also update the list yourself with the
+[all-contributors CLI](https://allcontributors.org/docs/en/cli/overview):
+
+```bash
+# Add a contributor with one or more contribution types
+npx all-contributors-cli add <username> <type> [<type> ...]
+
+# Regenerate the README contributors table from .all-contributorsrc
+npx all-contributors-cli generate
+```
+
+Commit both the updated `.all-contributorsrc` and the regenerated `README.md`.
+
+### Contribution type codes
+
+Use one or more of the following codes when adding a contributor:
+
+| Code | Meaning |
+|---|---|
+| `code` | Code contributions |
+| `doc` | Documentation |
+| `test` | Tests |
+| `review` | Reviewing pull requests |
+| `maintenance` | Repository maintenance |
+| `design` | Design and UX |
+| `bug` | Bug reports and triage |
+| `ideas` | Ideas and feature proposals |
+| `infra` | Infrastructure and CI |
+| `tool` | Tooling |
+| `translation` | Translations |
+| `security` | Security work |
+| `question` | Answering questions |
+| `mentoring` | Mentoring contributors |
+| `talk` | Talks and presentations |
+| `blog` | Blog posts and articles |
+| `example` | Examples and tutorials |
+
+See the [all-contributors emoji key](https://allcontributors.org/docs/en/emoji-key)
+for the full list of supported types.
+
 ## Pull Request Guidelines
 
 - Keep PRs focused — one feature or fix per PR.

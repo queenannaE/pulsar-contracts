@@ -739,6 +739,12 @@ impl PaymentContract {
     ///
     /// Can be called by the merchant themselves or by the admin multi-sig.
     ///
+    /// # Stats policy (SC-069)
+    /// Deactivation applies the soft-delete policy documented in the ADR
+    /// (see `docs/adr/`): `MerchantStats` are preserved for auditability but
+    /// are no longer TTL-extended once the merchant is inactive, so they
+    /// expire naturally and do not cause unbounded storage growth.
+    ///
     /// # Parameters
     /// - `caller` — The address initiating the deactivation; must be authenticated.
     ///   If `admin_authorizers` is `None`, `caller` must equal `merchant_address`.
@@ -775,6 +781,10 @@ impl PaymentContract {
 
     /// Deactivate the caller's own merchant account (MISC-035).
     ///
+    /// Applies the SC-069 soft-delete stats policy: `MerchantStats` are kept
+    /// but no longer TTL-extended while the merchant is inactive (see the ADR
+    /// in `docs/adr/`).
+    ///
     /// Self-service offboarding: a merchant can close their account without
     /// waiting for an admin to act. The merchant must authenticate the call
     /// and can only deactivate their own account — the address passed as
@@ -786,6 +796,11 @@ impl PaymentContract {
     /// `Active` subscription belonging to the merchant. Cancelled
     /// subscriptions can no longer be charged. Existing payment history and
     /// refunds are preserved.
+    ///
+    /// # Stats policy (SC-069)
+    /// Applies the soft-delete policy documented in the ADR (see
+    /// `docs/adr/`): `MerchantStats` are retained but no longer TTL-extended
+    /// while the merchant is inactive, allowing them to expire naturally.
     ///
     /// # Parameters
     /// - `merchant_address` — The merchant deactivating their own account;
@@ -844,14 +859,16 @@ impl PaymentContract {
         }
         merchant.active = true;
         storage::save_merchant(&env, &merchant);
-        // ── Stats policy on reactivation (SC-044) ────────────────────────────
+        // ── Stats policy on reactivation (SC-044 / SC-069) ───────────────────
         // Decision: PRESERVE historical `MerchantStats` across deactivation
         // periods and record an activation-period marker instead of resetting.
         // Resetting would destroy auditable history and break refunds/reports
         // that reference payments made before deactivation. Instead we stamp
         // `stats_period_start` with the reactivation timestamp so integrators
         // can compute per-activation-period stats by filtering on `paid_at`.
-        // See docs/adr/ for the full ADR entry.
+        // Under the SC-069 soft-delete policy, inactive merchants' stats are
+        // not TTL-extended; reactivation resumes TTL extension by saving them
+        // again here. See docs/adr/ for the full ADR entry.
         let mut stats = storage::get_merchant_stats(&env, &merchant_address);
         stats.stats_period_start = env.ledger().timestamp();
         storage::save_merchant_stats(&env, &stats);
