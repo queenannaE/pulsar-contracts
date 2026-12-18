@@ -1,0 +1,102 @@
+# Configuration for Release Drafter: https://github.com/release-drafter/release-drafter
+name-template: 'v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+
+# Categories map PR labels to Keep A Changelog headings.
+categories:
+  - title: 'Added'
+    labels:
+      - 'feature'
+      - 'enhancement'
+      - 'added'
+  - title: 'Changed'
+    labels:
+      - 'change'
+      - 'changed'
+      - 'refactor'
+      - 'documentation'
+      - 'dependencies'
+  - title: 'Fixed'
+    labels:
+      - 'fix'
+      - 'bugfix'
+      - 'bug'
+      - 'fixed'
+  - title: 'Removed'
+    labels:
+      - 'removed'
+      - 'deprecation'
+  - title: 'Security'
+    labels:
+      - 'security'
+
+# PRs without a matching category label fall into this section.
+change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
+change-title-escapes: '\<*_&' # Escape Markdown/HTML characters in titles.
+
+# Version resolution based on PR labels.
+version-resolver:
+  major:
+    labels:
+      - 'major'
+      - 'breaking'
+  minor:
+    labels:
+      - 'minor'
+      - 'feature'
+      - 'enhancement'
+  patch:
+    labels:
+      - 'patch'
+      - 'fix'
+      - 'bugfix'
+      - 'bug'
+      - 'security'
+      - 'dependencies'
+  default: patch
+
+# Release notes template.
+template: |
+  ## What's Changed
+
+  $CHANGES
+
+  **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
+
+# Exclude certain PRs from the draft.
+exclude-labels:
+  - 'skip-changelog'
+  - 'no-changelog'
+
+# Automatically label PRs based on their title (PR title convention).
+autolabeler:
+  - label: 'feature'
+    title:
+      - '/^feat(\(.+\))?:/i'
+  - label: 'fix'
+    title:
+      - '/^fix(\(.+\))?:/i'
+  - label: 'documentation'
+    title:
+      - '/^docs(\(.+\))?:/i'
+  - label: 'refactor'
+    title:
+      - '/^refactor(\(.+\))?:/i'
+  - label: 'security'
+    title:
+      - '/^security(\(.+\))?:/i'
+  - label: 'dependencies'
+    title:
+      - '/^chore\(deps\):/i'
+  - label: 'skip-changelog'
+    title:
+      - '/^chore(\(.+\))?:/i'
+      - '/^ci(\(.+\))?:/i'
+      - '/^test(\(.+\))?:/i'
+
+# Draft release settings.
+draft: true
+prerelease: false
+include-pre-releases: false
+filter-by-commitish: true
+commitish: main

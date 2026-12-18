@@ -263,6 +263,54 @@ git tag v1
 - Reference any related issues with `Closes #<issue>`.
 - All CI checks must pass before merging.
 
+### PR Title Convention
+
+CHANGELOG entries are drafted automatically by
+[release-drafter](https://github.com/release-drafter/release-drafter) from the
+titles of merged PRs (see `.github/workflows/release-drafter.yml` and
+`.github/release-drafter.yml`). A draft GitHub Release is regenerated on every
+merge to `main`, so the title you choose becomes the public changelog line.
+
+Titles should be short, imperative, and prefixed with the issue tag when one
+exists:
+
+```
+<ISSUE-TAG>: <short imperative summary>
+```
+
+Examples:
+
+```
+MISC-059: Automate CHANGELOG entries with release-drafter
+SEC-009: Reject zero-amount payment orders
+feat: add merchant tier storage accessors
+fix: prevent double refund on cancelled orders
+```
+
+- Use the imperative mood ("add", "fix", "remove") — not "added" or "fixes".
+- Keep the summary under ~72 characters; put details in the PR description.
+- Do not include the issue number in the title if it is already linked via
+  `Closes #<issue>` in the description.
+
+### PR Labels and Changelog Categories
+
+release-drafter groups merged PRs into [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+sections based on the labels applied to the PR. Apply **at least one**
+category label to every PR:
+
+| Label | Changelog section | Use for |
+|---|---|---|
+| `enhancement` | **Added** | New features, functions, or capabilities |
+| `changed` | **Changed** | Changes to existing behaviour, refactors, dependency bumps |
+| `bug` | **Fixed** | Bug fixes and corrections |
+| `removed` | **Removed** | Deprecated or deleted features and APIs |
+| `security` | **Security** | Vulnerability fixes and hardening |
+
+PRs without a recognised label are collected under **Other Changes** — please
+avoid this by labelling your PR before requesting review. Labels can be added
+or changed at any time before merge; the draft release notes are regenerated
+on the next merge to `main`.
+
 ## Reporting Issues
 
 Open a GitHub Issue with:

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useAdminAuth } from "../hooks/useAdminAuth";
 import { useAuditLog } from "../hooks/useAuditLog";
 import { useContractCall } from "../hooks/useContractCall";
@@ -57,8 +57,20 @@ function AdminPanelContent({
 
   const [stats, setStats] = useState<GlobalStats | null>(null);
   const [merchants, setMerchants] = useState<Merchant[]>([]);
-  const [tab, setTab] = useState<"stats" | "merchants" | "log">("stats");
+  const [tab, setTab] = useState<"stats" | "merchants" | "log">(() => {
+    if (typeof window === "undefined") return "stats";
+    const param = new URLSearchParams(window.location.search).get("tab");
+    return param === "merchants" || param === "log" || param === "stats" ? param : "stats";
+  });
   const [pendingDeactivation, setPendingDeactivation] = useState<Merchant | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("tab") === tab) return;
+    url.searchParams.set("tab", tab);
+    window.history.replaceState(null, "", url.toString());
+  }, [tab]);
 
   async function loadStats() {
     await statsCall.execute(async () => {

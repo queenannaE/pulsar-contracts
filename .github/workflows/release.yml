@@ -109,6 +109,23 @@ jobs:
             echo "tag_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # MISC-059: Auto-draft CHANGELOG entries from merged PR titles/labels.
+  # Runs on every push to main and updates a single draft GitHub Release.
+  # Categories are configured in .github/release-drafter.yml.
+  release-drafter:
+    name: Draft Release Notes (MISC-059)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: release-drafter/release-drafter@v6
+        with:
+          config-name: release-drafter.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   release:
     name: Create GitHub Release
     needs: [audit-gate, validate-tag, semver-regex-test, check-version]

@@ -2941,6 +2941,45 @@ fn test_process_subscription_payment_cancelled_fails() {
     );
 }
 
+/// SC-066: A scheduler retrying `process_subscription_payment` after the
+/// subscription has been cancelled must be rejected with
+/// `SubscriptionNotActive`, even once the billing interval has elapsed.
+#[test]
+fn test_subscription_payment_after_cancellation_rejected() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 5000);
+
+    let sub_id = bytes(&env, "SUB_066");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // Cancel the subscription.
+    client.cancel_subscription(&payer, &sub_id);
+    assert_eq!(
+        client.get_subscription(&sub_id).status,
+        crate::types::SubscriptionStatus::Cancelled
+    );
+
+    // Scheduler retries after the interval has elapsed — must be rejected.
+    env.ledger().with_mut(|l| l.timestamp = 10_000_000);
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::SubscriptionNotActive))
+    );
+}
+
 #[test]
 fn test_get_subscription_not_found_fails() {
     let (env, client) = setup();

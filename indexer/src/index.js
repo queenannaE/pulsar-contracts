@@ -25,9 +25,29 @@ const {
   DATABASE_URL,
   PORT = 3001,
   START_LEDGER,
+  DB_CONNECTION_TIMEOUT_MS = 5000,
+  DB_IDLE_TIMEOUT_MS = 30000,
 } = process.env;
 
-const db = new Pool({ connectionString: DATABASE_URL });
+const connectionTimeoutMillis = Number(DB_CONNECTION_TIMEOUT_MS) || 5000;
+const idleTimeoutMillis = Number(DB_IDLE_TIMEOUT_MS) || 30000;
+
+const db = new Pool({
+  connectionString: DATABASE_URL,
+  connectionTimeoutMillis,
+  idleTimeoutMillis,
+});
+
+db.on('error', (err) => {
+  if (err && (err.code === 'ETIMEDOUT' || /timeout/i.test(err.message || ''))) {
+    console.error(
+      `[DB] PostgreSQL connection timeout exceeded after ${connectionTimeoutMillis}ms:`,
+      err.message
+    );
+  } else {
+    console.error('[DB] Unexpected PostgreSQL pool error:', err && err.message);
+  }
+});
 const app = express();
 
 // Correlation ID middleware: read or generate X-Request-ID, echo it back,
