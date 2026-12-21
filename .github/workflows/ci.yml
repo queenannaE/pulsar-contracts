@@ -813,3 +813,117 @@ jobs:
         # Fetch the latest RustSec advisory DB from GitHub so the next
         # on-demand audit run uses current data.
         run: cargo audit --deny warnings --update
+
+  # T-041: Weekly Criterion.rs benchmark job for heavy contract storage
+  # operations (get_merchant_payment_history, cleanup_expired_payments).
+  # Results are uploaded as artifacts and compared against the previous
+  # week's baseline; the job fails if any benchmark regresses by more than
+  # 20% week-over-week. See docs/benchmarks.md for local usage.
+  benchmarks:
+    name: Contract Storage Benchmarks
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      actions: read  # required to download the previous week's benchmark artifact
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Get rustc version
+        id: rustc-version
+        run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-bench-${{ steps.rustc-version.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-bench-${{ steps.rustc-version.outputs.version }}-
+            ${{ runner.os }}-cargo-bench-
+
+      - name: Run Criterion benchmarks
+        run: cargo bench --all-features --locked -- --output-format bencher | tee bench-output.txt
+        working-directory: contracts/payment-processing-contract
+
+      - name: Upload benchmark results as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results-${{ github.run_id }}
+          path: |
+            contracts/payment-processing-contract/bench-output.txt
+            contracts/payment-processing-contract/target/criterion/
+          retention-days: 90
+
+      - name: Download previous week's benchmark results
+        id: previous
+        uses: dawidd6/action-download-artifact@v6
+        continue-on-error: true
+        with:
+          workflow: ci.yml
+          workflow_conclusion: success
+          name_is_regexp: true
+          name: ^benchmark-results-[0-9]+$
+          path: previous-bench
+          if_no_artifact_found: warn
+
+      - name: Compare against previous week (fail on >20% regression)
+        run: |
+          set -euo pipefail
+          PREV_FILE=$(find previous-bench -name 'bench-output.txt' | head -1 || true)
+          if [ -z "$PREV_FILE" ]; then
+            echo "::warning::No previous benchmark artifact found; skipping week-over-week comparison."
+            echo "## Benchmark Comparison" >> "$GITHUB_STEP_SUMMARY"
+            echo "No previous baseline available — this run becomes the baseline." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - "$PREV_FILE" contracts/payment-processing-contract/bench-output.txt <<'PY'
+          import sys
+
+          THRESHOLD = 0.20  # 20% week-over-week regression limit
+
+          def parse(path):
+              results = {}
+              with open(path) as f:
+                  for line in f:
+                      parts = line.strip().split()
+                      if len(parts) >= 4 and parts[1] == "ns/iter":
+                          try:
+                              results[parts[0]] = float(parts[2])
+                          except ValueError:
+                              pass
+              return results
+
+          prev = parse(sys.argv[1])
+          curr = parse(sys.argv[2])
+
+          regressions = []
+          lines = ["## Benchmark Comparison (week-over-week)", "",
+                   "| Benchmark | Previous (ns) | Current (ns) | Change |",
+                   "|-----------|---------------|--------------|--------|"]
+          for name, cur in sorted(curr.items()):
+              if name not in prev or prev[name] <= 0:
+                  lines.append(f"| {name} | n/a | {cur:.0f} | n/a |")
+                  continue
+              change = (cur - prev[name]) / prev[name]
+              flag = " ⚠️" if change > THRESHOLD else ""
+              lines.append(f"| {name} | {prev[name]:.0f} | {cur:.0f} | {change * 100:+.1f}%{flag} |")
+              if change > THRESHOLD:
+                  regressions.append((name, change))
+
+          with open("bench-summary.md", "w") as out:
+              out.write("\n".join(lines) + "\n")
+
+          if regressions:
+              for name, change in regressions:
+                  print(f"::error::Benchmark '{name}' regressed by {change * 100:.1f}% (limit 20%).")
+              sys.exit(1)
+          print("No benchmark regressed by more than 20% week-over-week.")
+          PY
+          cat bench-summary.md >> "$GITHUB_STEP_SUMMARY"

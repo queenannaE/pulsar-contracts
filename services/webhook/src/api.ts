@@ -63,6 +63,73 @@ async function sendChallenge(url: string, merchantAddress: string, token: string
   }
 }
 
+// ── Cached contract admin address ───────────────────────────────────────────
+//
+// The contract's admin address is cached in memory and refreshed whenever the
+// event listener observes an `admin_transferred` contract event.  Requests
+// authenticated as an admin are validated against this cache so that a
+// transfer on-chain immediately invalidates the previous admin's off-chain
+// privileges (SEC-028).
+//
+// The cache is process-local; propagation delay between the on-chain event
+// and the cache update is bounded by the listener's polling interval and is
+// documented in the operations runbook.
+
+let cachedAdminAddress: string | null = null;
+let cachedAdminUpdatedAt: number | null = null;
+
+function normalizeAddress(address: string): string {
+  return address.trim().toLowerCase();
+}
+
+export function getCachedAdminAddress(): string | null {
+  return cachedAdminAddress;
+}
+
+export function getCachedAdminUpdatedAt(): number | null {
+  return cachedAdminUpdatedAt;
+}
+
+/**
+ * Update the cached admin address.  Called by the event listener when an
+ * `admin_transferred` contract event is processed, and by tests.
+ */
+export function setCachedAdminAddress(address: string | null): void {
+  cachedAdminAddress = address === null ? null : normalizeAddress(address);
+  cachedAdminUpdatedAt = Date.now();
+}
+
+/**
+ * Handle an `admin_transferred` contract event payload.  Accepts the new
+ * admin address under either `newAdmin` or `new_admin` (snake_case) keys.
+ */
+export function handleAdminTransferredEvent(payload: {
+  newAdmin?: string;
+  new_admin?: string;
+}): void {
+  const next = payload.newAdmin ?? payload.new_admin;
+  if (typeof next !== "string" || !next.trim()) {
+    console.warn("[webhook] admin_transferred event missing new admin address");
+    return;
+  }
+  setCachedAdminAddress(next);
+  console.log(
+    JSON.stringify({
+      level: "info",
+      service: "webhook",
+      message: "cached admin address updated from admin_transferred event",
+      adminAddress: cachedAdminAddress,
+      timestamp: new Date().toISOString(),
+    })
+  );
+}
+
+function isCurrentAdmin(address: unknown): boolean {
+  if (typeof address !== "string" || !address.trim()) return false;
+  if (cachedAdminAddress === null) return false;
+  return normalizeAddress(address) === cachedAdminAddress;
+}
+
 export function createRouter(rpcUrl: string, contractId: string): express.Router {
   const router = express.Router();
   router.use(requestIdMiddleware);
@@ -101,6 +168,31 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   function errorBody(req: express.Request, error: string, extra: Record<string, unknown> = {}) {
     const requestId = (req.res?.locals.requestId as string | undefined) ?? "unknown";
     return { error, requestId, ...extra };
+  }
+
+  // ── Admin authentication middleware ────────────────────────────────────────
+  //
+  // Admin endpoints require the caller to identify itself as the current
+  // contract admin via the X-Admin-Address header.  The address is checked
+  // against the cached admin address, which is refreshed on every
+  // `admin_transferred` event.  Once a transfer has been observed, the old
+  // admin address is rejected with 403.
+  function requireCurrentAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+    const provided = req.header("X-Admin-Address");
+    if (!provided) {
+      res.status(401).json(errorBody(req, "ADMIN_AUTH_REQUIRED", { message: "X-Admin-Address header is required" }));
+      return;
+    }
+    if (cachedAdminAddress === null) {
+      res.status(503).json(errorBody(req, "ADMIN_UNKNOWN", { message: "Admin address has not been initialized" }));
+      return;
+    }
+    if (!isCurrentAdmin(provided)) {
+      logRequest(req, "rejected request from non-current admin", { providedAdmin: provided });
+      res.status(403).json(errorBody(req, "ADMIN_FORBIDDEN", { message: "Caller is not the current contract admin" }));
+      return;
+    }
+    next();
   }
 
   const metrics = {
@@ -193,6 +285,14 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
     const durationMs = Date.now() - start;
     recordMetrics("totalMetricsCalls", durationMs);
     res.status(200).set("X-Health-Duration-Ms", durationMs.toString()).json(payload);
+  });
+
+  // GET /admin/current — report the cached admin address (for diagnostics)
+  router.get("/admin/current", (_req, res) => {
+    res.json({
+      adminAddress: cachedAdminAddress,
+      updatedAt: cachedAdminUpdatedAt ? new Date(cachedAdminUpdatedAt).toISOString() : null,
+    });
   });
 
   // POST /webhooks — begin registration of a webhook URL for a merchant.
@@ -330,14 +430,16 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
 
   // ── DLQ Admin endpoints ────────────────────────────────────────────────────
   //
-  // These endpoints are intended for admin / ops use only.  In production,
-  // protect them with an API key or IP allowlist middleware before exposing
-  // them publicly.
+  // These endpoints are intended for admin / ops use only.  Callers must
+  // present the current contract admin address in the X-Admin-Address header;
+  // the address is validated against the cached admin address, which is
+  // refreshed whenever an `admin_transferred` event is processed.  After a
+  // transfer, the previous admin address is rejected with 403.
 
   // GET /admin/dlq — list all DLQ entries (newest first)
   // Query params:
   //   url_prefix — filter to entries whose target URL starts with this string
-  router.get("/admin/dlq", (_req, res) => {
+  router.get("/admin/dlq", requireCurrentAdmin, (_req, res) => {
     const urlPrefix =
       typeof _req.query["url_prefix"] === "string"
         ? _req.query["url_prefix"]
@@ -352,7 +454,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   });
 
   // GET /admin/dlq/:id — inspect a single DLQ entry
-  router.get("/admin/dlq/:id", (req, res, next) => {
+  router.get("/admin/dlq/:id", requireCurrentAdmin, (req, res, next) => {
     const entry = dlq.getEntry(req.params.id);
     if (!entry) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
@@ -366,7 +468,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   // On success the entry is removed from the DLQ.
   // On failure the entry is retained for further manual retry; a new DLQ
   // entry may be created by deliver() for the re-attempt.
-  router.post("/admin/dlq/:id/replay", async (req, res, next) => {
+  router.post("/admin/dlq/:id/replay", requireCurrentAdmin, async (req, res, next) => {
     const entry = dlq.getEntry(req.params.id);
     if (!entry) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
@@ -389,7 +491,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   });
 
   // DELETE /admin/dlq/:id — discard a DLQ entry without replaying
-  router.delete("/admin/dlq/:id", (req, res, next) => {
+  router.delete("/admin/dlq/:id", requireCurrentAdmin, (req, res, next) => {
     const removed = dlq.remove(req.params.id);
     if (!removed) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));

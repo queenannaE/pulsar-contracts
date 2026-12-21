@@ -178,7 +178,60 @@ export function requireApiKey(validKeys: Set<string>) {
   };
 }
 
-export function createAnalyticsRouter(databaseUrl: string): express.Router {
+/**
+ * Mutable holder for the on-chain admin address.
+ *
+ * The value is refreshed by the `admin_transferred` contract event listener
+ * (see `admin-events.ts`). Authorization checks read the current value on
+ * every request so that a transfer immediately invalidates the previous
+ * admin address without requiring a restart or config reload.
+ */
+export interface AdminAddressCache {
+  get(): string | null;
+  set(address: string | null): void;
+}
+
+export function createAdminAddressCache(initial: string | null = null): AdminAddressCache {
+  let current = initial;
+  return {
+    get: () => current,
+    set: (address: string | null) => {
+      current = address;
+    },
+  };
+}
+
+/**
+ * Express middleware that restricts a route to the current on-chain admin.
+ *
+ * The admin address is supplied via the `x-admin-address` header and compared
+ * against the cached address, which is updated whenever an `admin_transferred`
+ * event is observed. Requests from a previously-authorized admin are rejected
+ * with 403 once the cache has been updated.
+ */
+export function requireAdmin(adminCache: AdminAddressCache) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const provided = (req.header("x-admin-address") ?? "").trim();
+    const current = adminCache.get();
+
+    if (!provided) {
+      res.status(401).json({ error: "Missing admin address" });
+      return;
+    }
+
+    if (!current || provided !== current) {
+      res.status(403).json({ error: "Not authorized as admin" });
+      return;
+    }
+
+    next();
+  };
+}
+
+export function createAnalyticsRouter(
+  databaseUrl: string,
+  adminCache: AdminAddressCache = createAdminAddressCache(process.env.ANALYTICS_ADMIN_ADDRESS ?? null)
+): express.Router {
   const router = express.Router();
   const poolConfig = {
     max: intFromEnv("ANALYTICS_DB_POOL_MAX", 10),
@@ -193,6 +246,10 @@ export function createAnalyticsRouter(databaseUrl: string): express.Router {
 
   // Require a valid API key on all analytics routes.
   router.use("/analytics", requireApiKey(loadApiKeys()));
+
+  // Admin-only routes authorize against the cached on-chain admin address,
+  // which is refreshed by the `admin_transferred` event listener.
+  router.use("/analytics/admin", requireAdmin(adminCache));
 
   router.get("/analytics/summary", async (req, res) => {
     try {
@@ -351,6 +408,10 @@ export function createAnalyticsRouter(databaseUrl: string): express.Router {
     }
   });
 
+  router.get("/analytics/admin/status", (_req, res) => {
+    res.json({ admin_address: adminCache.get() });
+  });
+
   return router;
 }
 
@@ -358,10 +419,13 @@ export function createAnalyticsRouter(databaseUrl: string): express.Router {
  * Builds the analytics Express app with the shared error middleware registered
  * last so every error path returns the standardized error schema.
  */
-export function createAnalyticsApp(databaseUrl: string): express.Express {
+export function createAnalyticsApp(
+  databaseUrl: string,
+  adminCache: AdminAddressCache = createAdminAddressCache(process.env.ANALYTICS_ADMIN_ADDRESS ?? null)
+): express.Express {
   const app = express();
   app.use(express.json());
-  app.use(createAnalyticsRouter(databaseUrl));
+  app.use(createAnalyticsRouter(databaseUrl, adminCache));
   app.use((_req, res) => {
     res.status(404).json({ error: { code: "NOT_FOUND", message: "Not found" } });
   });
