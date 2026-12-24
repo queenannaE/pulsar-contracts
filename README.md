@@ -23,6 +23,7 @@ coordinated disclosure, and the current [rewards and recognition policy](SECURIT
 | [Contract ABI (JSON)](docs/contract-abi.json) | Machine-readable ABI for tooling and code generation |
 | [Idempotency Guide](docs/IDEMPOTENCY_GUIDE.md) | Handling network retries and `PaymentAlreadyExists` safely |
 | [Subscription Guide](docs/SUBSCRIPTION_GUIDE.md) | Recurring-payment lifecycle and the off-chain scheduler requirements |
+| [Service Level Agreement](docs/SLA.md) | Uptime, maintenance windows, incident response, and data retention targets for hosted services |
 | [Governance](docs/GOVERNANCE.md) | Process for proposing, reviewing, and approving contract parameter changes |
 | [Privacy & GDPR Considerations](docs/PRIVACY.md) | On-chain personal data, controller/processor roles, legal basis, data subject rights, and integrator recommendations |
 
@@ -307,6 +308,11 @@ stellar contract invoke \
   -- set_admin \
   --admin <ADMIN_ADDRESS>
 ```
+
+> **Reliability expectations:** Self-hosted deployments are operated by you and
+> carry no uptime commitment from the Pulsar project. For any hosted/managed
+> offering, see the [Service Level Agreement](docs/SLA.md) for uptime,
+> maintenance windows, incident response times, and data retention.
 
 ---
 
