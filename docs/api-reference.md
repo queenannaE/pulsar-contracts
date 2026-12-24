@@ -15,14 +15,17 @@ A machine-readable ABI is available at [`docs/contract-abi.json`](./contract-abi
   - [Admin](#admin)
   - [Merchant Management](#merchant-management)
   - [Payment Processing](#payment-processing)
+  - [Batch Payment Initiation](#batch-payment-initiation)
   - [Payment Queries](#payment-queries)
   - [Refunds](#refunds)
   - [Multi-Signature Payments](#multi-signature-payments)
   - [Admin Config](#admin-config)
 - [Events](#events)
 - [Error Codes](#error-codes)
+- [HTTP Error Response Format](#http-error-response-format)
 - [TypeScript SDK](#typescript-sdk)
 - [HTTP API (Off-Chain Services)](#http-api-off-chain-services)
+  - [API Versioning](#api-versioning)
   - [Health Endpoints](#health-endpoints)
   - [Merchant Routes](#merchant-routes)
   - [Payment Routes](#payment-routes)
@@ -105,9 +108,9 @@ Any | Completed | PartiallyRefunded | FullyRefunded
 | Field                | Type                    | Description |
 |---|---|---|
 | `address`            | `Address`               | Merchant Stellar address |
-| `name`               | `String`                | Display name |
-| `description`        | `String`                | Merchant description |
-| `contact_info`       | `String`                | Contact email/URL |
+| `name`               | `String`                | Display name. **Max 100 bytes** (`MAX_MERCHANT_NAME_LEN`) |
+| `description`        | `String`                | Merchant description. **Max 500 bytes** (`MAX_MERCHANT_DESCRIPTION_LEN`) |
+| `contact_info`       | `String`                | Contact email/URL. **Max 200 bytes** (`MAX_MERCHANT_CONTACT_LEN`) |
 | `category`           | `MerchantCategory`      | Business category |
 | `active`             | `bool`                  | Whether the merchant is active |
 | `registered_at`      | `u64`                   | Unix timestamp of registration |
@@ -128,6 +131,7 @@ Used as input to `process_payment_with_signature` and `initiate_multisig_payment
 | `amount`           | `i128`    | Payment amount in the token's smallest unit |
 | `description`      | `String`  | Human-readable description |
 | `expires_at`       | `u64`     | Unix timestamp (seconds). `0` = never expires |
+| `metadata`         | `Bytes`   | Optional opaque metadata. **Max 1024 bytes** (`MAX_METADATA_SIZE_BYTES`) |
 
 ---
 
@@ -204,6 +208,16 @@ All fields are optional. Omit or pass `null` to match all values.
 
 ---
 
+### `RefundPage` (struct)
+
+| Field         | Type                    | Description |
+|---|---|---|
+| `records`     | `Vec<RefundRecord>`     | Current page of results |
+| `next_cursor` | `Option<Bytes>`         | Opaque cursor — encode as base64 for textual transport. `null` = last page |
+| `total`       | `u32`                   | Total refunds (before pagination) |
+
+---
+
 ### `GlobalStats` (struct)
 
 | Field                 | Type   | Description |
@@ -267,7 +281,12 @@ Registers a new merchant. The caller must be `merchant_address`.
 | `contact_info`     | `String`           |
 | `category`         | `MerchantCategory` |
 
-**Errors**: `MerchantAlreadyRegistered`
+**Field length limits**: `name` is capped at **100 bytes**
+(`MAX_MERCHANT_NAME_LEN`), `description` at **500 bytes**
+(`MAX_MERCHANT_DESCRIPTION_LEN`), and `contact_info` at **200 bytes**
+(`MAX_MERCHANT_CONTACT_LEN`). Exceeding any limit fails with `InvalidInput`.
+
+**Errors**: `MerchantAlreadyRegistered`, `InvalidInput` (field exceeds length limit)
 
 ---
 
@@ -276,6 +295,27 @@ Registers a new merchant. The caller must be `merchant_address`.
 Deactivates a merchant. Callable by the merchant themselves or the admin.
 
 **Errors**: `Unauthorized`, `MerchantNotFound`
+
+---
+
+#### `self_deactivate_merchant(merchant_address: Address)`
+
+Merchant self-service deactivation. The caller must authenticate as
+`merchant_address` and can only deactivate their own account — attempting to
+deactivate any other merchant fails with `Unauthorized`.
+
+Deactivating the account also **cancels all active subscriptions** for the
+merchant. Emits the `merchant_deactivated` event with `merchant_address` and
+`caller` both set to the merchant's address.
+
+**Parameters**
+
+| Name               | Type      |
+|---|---|
+| `merchant_address` | `Address` |
+
+**Errors**: `Unauthorized` (caller is not `merchant_address`), `MerchantNotFound`,
+`MerchantInactive` (merchant is already deactivated)
 
 ---
 
@@ -302,11 +342,163 @@ verifying that `signature` is a valid ed25519 signature of the serialised
 | `signature`          | `BytesN<64>`   |
 | `merchant_public_key`| `BytesN<32>`   |
 
-**Errors**: `MerchantNotFound`, `MerchantInactive`, `PaymentAlreadyExists` (idempotent), `InvalidAmount`, `InvalidSignature`, `PaymentExpired`
+**Errors**: `MerchantNotFound`, `MerchantInactive`, `PaymentAlreadyExists` (idempotent), `InvalidAmount`, `InvalidSignature`, `PaymentExpired`, `InvalidInput` (metadata too large)
 
 > **Idempotency**: `PaymentAlreadyExists` means the same `order_id` was already
 > processed. Off-chain clients should treat this as a success on retry. See
 > [IDEMPOTENCY_GUIDE.md](./IDEMPOTENCY_GUIDE.md).
+
+> **Metadata size limit**: `order.metadata` is capped at **1024 bytes**
+> (`helper::MAX_METADATA_SIZE_BYTES`). The limit is validated by the standalone
+> `validate_metadata_size` helper, which is invoked on **every** code path that
+> writes metadata to storage (including any future metadata update operations),
+> so oversized metadata can never be persisted. Exceeding the limit fails with
+> `InvalidInput`.
+
+---
+
+### HTTP API: `POST /api/v1/payments`
+
+The backend exposes `POST /api/v1/payments` as a thin wrapper around
+`process_payment_with_signature`.
+
+#### `Idempotency-Key` header
+
+Clients **should** send an `Idempotency-Key` request header with every call:
+
+- Use a **stable, unique key per logical payment** (e.g. a UUID generated once
+  and reused for all retries of that payment). Do not generate a new key on
+  retry, or the retry will be treated as a new submission.
+- The server caches the response for a given key for **24 hours**.
+- On replay (same key within the cache window), the server returns the
+  **cached response** instead of submitting a new payment. The replayed
+  response includes `idempotent: true` so clients can distinguish it from a
+  fresh submission.
+- After 24 hours the cache entry expires and the key may be reused.
+
+```http
+POST /api/v1/payments
+Content-Type: application/json
+Idempotency-Key: 6f1c2b9e-3a4d-4f8e-9c1a-2b7d5e0f8a31
+
+{ "payer": "G...", "order": { ... }, "signature": "...", "merchantPublicKey": "..." }
+```
+
+```json
+{ "success": true, "idempotent": true, "payment": { ... } }
+```
+
+See [IDEMPOTENCY_GUIDE.md](./IDEMPOTENCY_GUIDE.md) for end-to-end retry guidance.
+
+---
+
+### Batch Payment Initiation
+
+#### `POST /api/v1/payments/batch`
+
+Submits multiple payment orders in a single HTTP request. Each order is
+submitted as its own Soroban transaction (one `process_payment_with_signature`
+invocation per order), so a failure in one order does not roll back the others.
+All results are returned together in a single response.
+
+**Batch size limit**: a maximum of **50** orders per request. Requests with more
+than 50 orders are rejected with HTTP `400` and error code `InvalidInput`; no
+orders are submitted.
+
+**Request body**
+
+| Field    | Type             | Description |
+|---|---|---|
+| `orders` | `BatchPaymentItem[]` | 1–50 payment orders to submit |
+
+Each `BatchPaymentItem`:
+
+| Field                 | Type           | Description |
+|---|---|---|
+| `payer`               | `Address`      | Source payer |
+| `order`               | `PaymentOrder` | Order to process (see [`PaymentOrder`](#paymentorder-struct)) |
+| `signature`           | `BytesN<64>`   | ed25519 signature over the serialised `order` |
+| `merchant_public_key` | `BytesN<32>`   | Merchant public key used to verify `signature` |
+
+```json
+{
+  "orders": [
+    {
+      "payer": "G...",
+      "order": {
+        "order_id": "ORDER-001",
+        "merchant_address": "G...",
+        "payer": "G...",
+        "token": "C...",
+        "amount": "1000",
+        "description": "Coffee purchase",
+        "expires_at": 0
+      },
+      "signature": "…64 bytes…",
+      "merchant_public_key": "…32 bytes…"
+    }
+  ]
+}
+```
+
+**Response body**
+
+| Field     | Type                 | Description |
+|---|---|---|
+| `results` | `BatchPaymentResult[]` | One entry per submitted order, in request order |
+| `succeeded` | `u32`              | Number of orders that succeeded |
+| `failed`  | `u32`                | Number of orders that failed |
+
+Each `BatchPaymentResult`:
+
+| Field      | Type             | Description |
+|---|---|---|
+| `index`    | `u32`            | Position of the order in the request (0-based) |
+| `order_id` | `Bytes`          | `order_id` from the submitted order |
+| `success`  | `bool`           | `true` if the payment was processed |
+| `tx_hash`  | `Option<String>` | Soroban transaction hash on success, `null` on failure |
+| `error`    | `Option<String>` | Error name (see [Error Codes](#error-codes)) on failure, `null` on success |
+
+> **Idempotency**: an order that fails with `PaymentAlreadyExists` is reported
+> as a failure in `results` with `error: "PaymentAlreadyExists"`. Clients should
+> treat that specific error as a success on retry, exactly as with the single
+> payment endpoint.
+
+**Example — all orders succeed** (`200 OK`)
+
+```json
+{
+  "results": [
+    { "index": 0, "order_id": "ORDER-001", "success": true, "tx_hash": "abc…", "error": null },
+    { "index": 1, "order_id": "ORDER-002", "success": true, "tx_hash": "def…", "error": null }
+  ],
+  "succeeded": 2,
+  "failed": 0
+}
+```
+
+**Example — mixed success/failure** (`200 OK`)
+
+```json
+{
+  "results": [
+    { "index": 0, "order_id": "ORDER-001", "success": true,  "tx_hash": "abc…", "error": null },
+    { "index": 1, "order_id": "ORDER-002", "success": false, "tx_hash": null,   "error": "MerchantInactive" },
+    { "index": 2, "order_id": "ORDER-003", "success": false, "tx_hash": null,   "error": "InvalidSignature" }
+  ],
+  "succeeded": 1,
+  "failed": 2
+}
+```
+
+**Example — over the batch limit** (`400 Bad Request`)
+
+```json
+{
+  "error": "InvalidInput",
+  "message": "Batch size exceeds maximum of 50 orders"
+}
+```
 
 ---
 
@@ -341,6 +533,34 @@ Same signature as `get_merchant_payment_history` but scoped to a payer.
 
 ---
 
+#### REST: `GET /api/v1/payments`
+
+Returns a paginated page of payments. Accepts the following query parameters:
+
+| Parameter | Type     | Notes |
+|---|---|---|
+| `cursor`  | `string` | Opaque cursor from a previous response. Omit for the first page |
+| `limit`   | `number` | Page size. **Maximum 100** (configurable via the `MAX_PAGE_SIZE` env var) |
+
+**Maximum page size**: `limit` is capped at **100** by default. The cap can be
+raised or lowered by setting the `MAX_PAGE_SIZE` environment variable on the
+server.
+
+**Errors**: If the requested `limit` exceeds the cap, the endpoint responds with
+**HTTP 422 Unprocessable Entity** and a descriptive error body, e.g.:
+
+```json
+{
+  "error": "limit exceeds maximum page size",
+  "max_page_size": 100
+}
+```
+
+Clients should clamp their requested `limit` to the documented maximum (or read
+it from the error response) and retry.
+
+---
+
 #### `get_global_payment_stats(admin, date_start, date_end) → GlobalStats`
 
 Admin only. Returns aggregate stats across all merchants.
@@ -349,18 +569,34 @@ Admin only. Returns aggregate stats across all merchants.
 
 ---
 
-#### `get_merchant_stats(merchant, date_start, date_end) → MerchantStats`
+#### `get_merchant_stats(caller, merchant, date_start, date_end) → MerchantStats`
 
-Accessible by the merchant (own stats) or admin (any merchant).
+Returns revenue and refund statistics for a merchant.
+
+| Parameter    | Type      | Notes |
+|---|---|---|
+| `caller`     | `Address` | Authenticated caller — must be the admin or `merchant` |
+| `merchant`   | `Address` | Merchant whose stats are being queried |
+| `date_start` | `Option<u64>` | `null` for no lower bound |
+| `date_end`   | `Option<u64>` | `null` for no upper bound |
+
+**Access control**: `caller` must be authenticated and must be either the
+admin or the merchant whose stats are being queried. Any other address is
+rejected with `Unauthorized`, so integrators must pass the correct caller
+address (and sign the invocation as that address).
 
 - No date range: returns cached stats — O(1).
 - With date range: computes on-demand — O(n) where n = merchant's payment count.
+
+**Errors**: `Unauthorized`, `MerchantNotFound`
 
 ---
 
 ### Refunds
 
-Refund window: **30 days + 1-hour grace buffer** from `paid_at`.
+Refund window: **30 days + 1-hour grace buffer** from `paid_at`. Both values are
+configurable by the admin via `set_refund_window` (see [Admin Config](#admin-config));
+the values above are the defaults applied on first access.
 
 #### `initiate_refund(caller, refund_id, order_id, amount, reason)`
 
@@ -382,7 +618,45 @@ Transfers funds. Requires merchant auth. Refund must be in `Approved` state.
 
 ---
 
+#### `get_refund_page(cursor, limit) → RefundPage`
+
+Returns a paginated, cursor-based page of refunds. This replaces the former
+`get_all_refunds`, which loaded the entire refund list into memory in a single
+call and has been **removed** (SC-052). Clients that previously called
+`get_all_refunds` must migrate to `get_refund_page`, iterating until
+`next_cursor` is `null`.
+
+| Parameter | Type            | Notes |
+|---|---|---|
+| `cursor`  | `Option<Bytes>` | `null` for first page |
+| `limit`   | `u32`           | Max 100 |
+
+**Returns**: `RefundPage`
+
+**Errors**: `InvalidInput` (limit out of range or malformed cursor)
+
+> **Migration**: `get_all_refunds` is deprecated and no longer available. To
+> fetch all refunds, loop over `get_refund_page`:
+>
+> ```typescript
+> let cursor: Uint8Array | null = null;
+> const all: RefundRecord[] = [];
+> do {
+>   const page = await contract.getRefundPage(cursor, 100);
+>   all.push(...page.records);
+>   cursor = page.next_cursor;
+> } while (cursor !== null);
+> ```
+
+---
+
 ### Multi-Signature Payments
+
+`required_signers` is capped at `storage::MAX_SIGNERS` (10). A list that is
+empty, exceeds this cap, or contains duplicate addresses is rejected with
+`PaymentError::InvalidInput`. The cap bounds signature-list storage growth
+and keeps `sign_multisig_payment`/`execute_multisig_payment` within Soroban
+resource limits.
 
 #### `initiate_multisig_payment(initiator, payment_id, order, required_signers)`
 
@@ -411,6 +685,35 @@ Removes payments older than the configured cleanup period.
 #### `set_payment_cleanup_period(admin: Address, period: u64)`
 
 Default: `7,776,000` seconds (90 days).
+
+---
+
+#### `set_refund_window(admin: Address, window_secs: u64, grace_buffer_secs: u64)`
+
+Admin only. Updates the refund window and grace buffer stored in contract
+instance storage. Previously these were compile-time constants
+(`REFUND_WINDOW`, `REFUND_GRACE_BUFFER`) that required a full redeployment to
+change (SC-055).
+
+| Parameter           | Type     | Notes |
+|---|---|---|
+| `admin`             | `Address`| Must be the contract admin |
+| `window_secs`       | `u64`    | Refund window in seconds |
+| `grace_buffer_secs` | `u64`    | Grace buffer added to the window, in seconds |
+
+**Defaults** (applied on first access when no value has been set):
+
+| Setting             | Default value | Equivalent |
+|---|---|---|
+| `window_secs`       | `2,592,000`   | 30 days |
+| `grace_buffer_secs` | `3,600`       | 1 hour |
+
+**Bounds validation**:
+
+- `window_secs` must be greater than `0` and at most `31,536,000` seconds (365 days).
+- `grace_buffer_secs` must be at most `604,800` seconds (7 days).
+
+**Errors**: `Unauthorized` (caller is not admin), `InvalidInput` (value out of bounds)
 
 ---
 
@@ -449,6 +752,19 @@ Emitted by `deactivate_merchant`.
 |---|---|
 | `merchant_address` | `Address` |
 | `caller`           | `Address` |
+
+---
+
+### `merchant_tier_changed`
+
+Emitted by `set_merchant_tier` (SC-056).
+
+| Field              | Type           |
+|---|---|
+| `merchant_address` | `Address`      |
+| `old_tier`         | `MerchantTier` |
+| `new_tier`         | `MerchantTier` |
+| `changed_by`       | `Address`      |
 
 ---
 
@@ -573,7 +889,7 @@ Emitted by `upgrade`.
 | 25   | `InsufficientBalance`         | Payer or merchant token balance too low for the transfer | No |
 | 30   | `RefundNotFound`              | Refund ID not found                                      | No |
 | 31   | `RefundAlreadyExists`         | Duplicate `refund_id` — treat as success on retry        | ✅ Yes |
-| 32   | `RefundWindowExpired`         | Past 30-day refund window                                | No |
+| 32   | `RefundWindowExpired`         | Past the configured refund window (default 30 days)      | No |
 | 33   | `RefundAmountExceedsPayment`  | Cumulative refund > original amount                      | No |
 | 34   | `RefundNotApproved`           | Refund not in Approved state                             | No |
 | 35   | `RefundAlreadyCompleted`      | Refund already completed or rejected                     | No |
@@ -582,6 +898,129 @@ Emitted by `upgrade`.
 | 42   | `MultisigAlreadyExecuted`     | Payment already executed — treat as success on retry     | ✅ Yes |
 | 43   | `InsufficientSignatures`      | Not all required signers have signed                     | No |
 | 50   | `InvalidInput`                | General input validation failure                         | No |
+
+---
+
+## HTTP Error Response Format
+
+All Pulsar Node.js/Express services return errors using a single, standard
+envelope. Clients can rely on this shape for every error path — validation
+failures, authentication errors, contract errors, and unexpected exceptions.
+
+### Schema
+
+```jsonc
+{
+  "error": {
+    "code": "string",       // stable, machine-readable error code
+    "message": "string",    // human-readable description
+    "requestId": "string"   // optional; correlates with server logs
+  }
+}
+```
+
+| Field       | Type     | Required | Description |
+|---|---|---|---|
+| `error`             | `object` | ✅ | Container for the error payload |
+| `error.code`        | `string` | ✅ | Stable identifier (see table below). Safe to branch on. |
+| `error.message`     | `string` | ✅ | Human-readable message. Do **not** parse this. |
+| `error.requestId`   | `string` | ❌ | Request correlation ID (also returned in the `X-Request-Id` response header when available). Include it when reporting issues. |
+
+> **Note**: The top-level response body contains **only** the `error` key.
+> Legacy shapes such as `{ "message": "..." }` or `{ "error": "..." }` are
+> deprecated and will be removed.
+
+### Example responses
+
+**Validation error (HTTP 400)**
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "amount must be greater than zero",
+    "requestId": "b1e6c2f0-8a4d-4c1e-9f2a-3d5e7c9a1b2f"
+  }
+}
+```
+
+**Contract error (HTTP 400)**
+
+```json
+{
+  "error": {
+    "code": "PAYMENT_ALREADY_EXISTS",
+    "message": "Payment with this order_id has already been processed",
+    "requestId": "b1e6c2f0-8a4d-4c1e-9f2a-3d5e7c9a1b2f"
+  }
+}
+```
+
+**Unexpected server error (HTTP 500)**
+
+```json
+{
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "message": "An unexpected error occurred",
+    "requestId": "b1e6c2f0-8a4d-4c1e-9f2a-3d5e7c9a1b2f"
+  }
+}
+```
+
+### Common error codes
+
+| `error.code`                  | HTTP status | Description |
+|---|---|---|
+| `VALIDATION_ERROR`            | 400 | Request body/query failed validation |
+| `UNAUTHORIZED`                | 401 | Missing or invalid authentication |
+| `FORBIDDEN`                   | 403 | Authenticated but not permitted |
+| `NOT_FOUND`                   | 404 | Resource does not exist |
+| `CONFLICT`                    | 409 | Request conflicts with current state |
+| `RATE_LIMITED`                | 429 | Too many requests |
+| `INTERNAL_ERROR`              | 500 | Unexpected server-side failure |
+| `SERVICE_UNAVAILABLE`         | 503 | Upstream dependency unavailable |
+
+Contract errors (see [Error Codes](#error-codes)) are surfaced with their
+`SCREAMING_SNAKE_CASE` names, e.g. `MERCHANT_NOT_FOUND`,
+`PAYMENT_ALREADY_EXISTS`, `REFUND_WINDOW_EXPIRED`, `INSUFFICIENT_SIGNATURES`.
+
+### Stack traces and production safety
+
+Stack traces are **never** included in HTTP error responses when
+`NODE_ENV=production`. In non-production environments a `stack` field may be
+appended under `error` for debugging, but clients must not depend on it:
+
+```jsonc
+// Development only — never present in production
+{
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "message": "An unexpected error occurred",
+    "requestId": "b1e6c2f0-8a4d-4c1e-9f2a-3d5e7c9a1b2f",
+    "stack": "Error: ...\n    at ..."
+  }
+}
+```
+
+### Client handling guidance
+
+```typescript
+async function callApi<T>(fn: () => Promise<Response>): Promise<T> {
+  const res = await fn();
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const err = body?.error ?? { code: 'UNKNOWN', message: res.statusText };
+    // Branch on err.code, never on err.message
+    throw Object.assign(new Error(err.message), {
+      code: err.code,
+      requestId: err.requestId,
+      status: res.status,
+    });
+  }
+  return res.json() as Promise<T>;
+}
+```
 
 ---
 
@@ -645,6 +1084,73 @@ Unless stated otherwise:
   listed per endpoint.
 - Amounts are serialised as strings to avoid precision loss on `i128` values.
 
+### API Versioning
+
+All merchant and payment routes are versioned under `/api/v1/`. The unversioned
+`/api/...` paths are **not** supported and will return `404`. When a breaking
+change is required, a new version (`/api/v2/`) is introduced and the previous
+version is kept available for a **6-month overlap period** before being
+removed. Clients should discover supported versions via the meta endpoint
+below rather than hard-coding assumptions about the current version.
+
+#### `GET /api`
+
+Meta endpoint listing the supported API versions and their deprecation dates.
+This endpoint is **not** versioned and is always available.
+
+**Response `200 OK`**
+
+```json
+{
+  "versions": [
+    {
+      "version": "v1",
+      "status": "current",
+      "basePath": "/api/v1",
+      "deprecated": false,
+      "deprecationDate": null,
+      "sunsetDate": null
+    }
+  ]
+}
+```
+
+| Field             | Type              | Description |
+|---|---|---|
+| `versions`        | `object[]`        | All currently supported API versions |
+| `version`         | `string`          | Version identifier, e.g. `v1` |
+| `status`          | `string`          | `current` \| `deprecated` |
+| `basePath`        | `string`          | Base path for the version, e.g. `/api/v1` |
+| `deprecated`      | `boolean`         | `true` once the version is deprecated |
+| `deprecationDate` | `string \| null`  | ISO-8601 date the version was deprecated, `null` if current |
+| `sunsetDate`      | `string \| null`  | ISO-8601 date the version will be removed (6 months after deprecation), `null` if current |
+
+When `v2` is introduced, `v1` remains available for 6 months and the response
+will list both versions, e.g.:
+
+```json
+{
+  "versions": [
+    {
+      "version": "v2",
+      "status": "current",
+      "basePath": "/api/v2",
+      "deprecated": false,
+      "deprecationDate": null,
+      "sunsetDate": null
+    },
+    {
+      "version": "v1",
+      "status": "deprecated",
+      "basePath": "/api/v1",
+      "deprecated": true,
+      "deprecationDate": "2025-01-01",
+      "sunsetDate": "2025-07-01"
+    }
+  ]
+}
+```
+
 ---
 
 ### Health Endpoints
@@ -673,9 +1179,9 @@ The analytics service exposes the same liveness contract.
 
 ### Merchant Routes
 
-Base path: `/merchants` (`api/src/routes/merchants.js`).
+Base path: `/api/v1/merchants` (`api/src/routes/merchants.js`).
 
-#### `GET /merchants/:address`
+#### `GET /api/v1/merchants/:address`
 
 Returns the merchant record for `address`.
 
@@ -704,7 +1210,7 @@ Returns the merchant record for `address`.
 
 ---
 
-#### `GET /merchants/:address/payments`
+#### `GET /api/v1/merchants/:address/payments`
 
 Paginated payment history for a merchant. Query parameters mirror
 `get_merchant_payment_history` on the contract.
@@ -742,9 +1248,9 @@ Paginated payment history for a merchant. Query parameters mirror
 
 ### Payment Routes
 
-Base path: `/payments` (`api/src/routes/payments.js`).
+Base path: `/api/v1/payments` (`api/src/routes/payments.js`).
 
-#### `GET /payments/:orderId`
+#### `GET /api/v1/payments/:orderId`
 
 Returns a single payment record. `orderId` is the hex-encoded `Bytes` order ID.
 
@@ -769,7 +1275,7 @@ Returns a single payment record. `orderId` is the hex-encoded `Bytes` order ID.
 
 ---
 
-#### `POST /payments`
+#### `POST /api/v1/payments`
 
 Submits a signed payment order to the contract.
 
@@ -850,9 +1356,50 @@ Time-bucketed payment volume and counts.
   "interval": "day",
   "points": [
     { "bucket": "2024-01-01", "payments": 12, "volume": "24000" }
-  ]
+  ],
+  "meta": {
+    "start": "2024-01-01T00:00:00.000Z",
+    "end": "2024-01-31T23:59:59.999Z",
+    "record_count": 12
+  }
 }
 ```
+
+**Response schema**
+
+| Field             | Type     | Description |
+|---|---|---|
+| `interval`        | `string` | Bucket size used (`hour` \| `day` \| `week` \| `month`) |
+| `points`          | `object[]` | Time buckets: `{ "bucket": string, "payments": number, "volume": string }` |
+| `meta`            | `object` | Response metadata describing the queried range |
+| `meta.start`      | `string` | ISO-8601 start of the queried range |
+| `meta.end`        | `string` | ISO-8601 end of the queried range |
+| `meta.record_count` | `number` | Number of records contributing to the response (`0` when no data exists) |
+
+**Empty-state behavior**
+
+When no data exists in the database for the requested date range, the endpoint
+does **not** return `404`. Instead it signals an empty result so clients can
+distinguish "no data yet" from a bad date range or a broken service:
+
+- `meta.record_count` is `0`, and
+- the response includes `"empty": true` (and `points: []`).
+
+```json
+{
+  "interval": "day",
+  "points": [],
+  "meta": {
+    "start": "2024-01-01T00:00:00.000Z",
+    "end": "2024-01-31T23:59:59.999Z",
+    "record_count": 0
+  },
+  "empty": true
+}
+```
+
+Clients should check `meta.record_count === 0` (or `empty === true`) and render
+an empty-state indicator rather than treating the response as an error.
 
 **Errors**: `400` invalid `interval` or date range.
 

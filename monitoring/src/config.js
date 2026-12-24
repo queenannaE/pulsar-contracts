@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * config.js — Runtime configuration for the Pulsar contract monitor.
  *
@@ -10,8 +11,23 @@
 const config = {
   // ── Stellar network ────────────────────────────────────────────────────────
 
-  /** Horizon base URL. Use https://horizon.stellar.org for Mainnet. */
+  /**
+   * Horizon base URL. Use https://horizon.stellar.org for Mainnet.
+   *
+   * SECURITY: The monitoring service should only connect to official Horizon
+   * URLs (e.g. https://horizon.stellar.org, https://horizon-testnet.stellar.org)
+   * or audited mirrors.  Plain-HTTP URLs are rejected with a startup warning
+   * because a MITM proxy could otherwise silently serve fraudulent data.
+   */
   horizonUrl: process.env.HORIZON_URL || "https://horizon-testnet.stellar.org",
+
+  /**
+   * Optional path to a PEM-encoded CA bundle used to validate the Horizon TLS
+   * certificate (env: HORIZON_CA_CERT).  Set this when connecting through a
+   * corporate/self-hosted network whose proxy presents a custom CA.  Leave
+   * empty to use the system trust store.
+   */
+  horizonCaCert: process.env.HORIZON_CA_CERT || "",
 
   /** The deployed contract ID to monitor. */
   contractId: process.env.CONTRACT_ID || "",
@@ -72,6 +88,31 @@ const config = {
   alertWebhookUrl: process.env.ALERT_WEBHOOK_URL || "",
 };
 
+/**
+ * Redact a URL so that only the scheme and host are retained.
+ *
+ * Webhook URLs (Slack, PagerDuty, etc.) frequently embed secret tokens in
+ * their path or query string.  Logging the full URL would leak those secrets
+ * into log aggregation systems, so we expose only `scheme://host`.
+ *
+ * @param {string} url - The URL to redact.
+ * @returns {string} `scheme://host`, or "[redacted]" for empty/invalid input.
+ */
+function redactUrl(url) {
+  if (typeof url !== "string" || url.trim() === "") {
+    return "[redacted]";
+  }
+  try {
+    const parsed = new URL(url);
+    if (!parsed.protocol || !parsed.host) {
+      return "[redacted]";
+    }
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "[redacted]";
+  }
+}
+
 // Validate required fields at startup.
 if (!config.contractId) {
   console.warn(
@@ -80,4 +121,17 @@ if (!config.contractId) {
   );
 }
 
+// SECURITY: Enforce HTTPS for Horizon connections.  Only official Horizon URLs
+// or audited mirrors should be used; a plain-HTTP endpoint could be spoofed by
+// a MITM proxy.
+if (!config.horizonUrl.startsWith("https:")) {
+  console.warn(
+    "[config] WARNING: HORIZON_URL does not use https: (" +
+      redactUrl(config.horizonUrl) +
+      "). The monitoring service should only connect to official Horizon URLs " +
+      "or audited mirrors over HTTPS."
+  );
+}
+
 module.exports = config;
+module.exports.redactUrl = redactUrl;

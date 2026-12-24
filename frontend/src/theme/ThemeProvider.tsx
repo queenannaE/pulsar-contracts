@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 import React, {
   createContext,
   useCallback,
@@ -5,6 +6,9 @@ import React, {
   useEffect,
   useState,
 } from "react";
+
+// NOTE: unit tests for the localStorage read/write cycle live in
+// ThemeProvider.test.tsx alongside this file.
 
 type Theme = "light" | "dark";
 

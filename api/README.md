@@ -32,11 +32,33 @@ Development mode (auto-restart):
 npm run dev
 ```
 
+## API Versioning
+
+All resource routes are versioned under `/api/v1/`. Breaking changes to request or response schemas are introduced as a new version (e.g. `/api/v2/`), with the previous version supported for a 6-month overlap period.
+
+**GET /api**
+
+Meta endpoint listing supported API versions along with their status and deprecation dates.
+
+Example response:
+```json
+{
+  "versions": [
+    {
+      "version": "v1",
+      "status": "current",
+      "deprecated_at": null,
+      "sunset_at": null
+    }
+  ]
+}
+```
+
 ## Endpoints
 
 ### Merchants
 
-**POST /api/merchants**
+**POST /api/v1/merchants**
 
 Register a merchant.
 
@@ -51,13 +73,13 @@ Request body:
 }
 ```
 
-**GET /api/merchants/:id**
+**GET /api/v1/merchants/:id**
 
 Retrieve merchant information.
 
 ### Payments
 
-**POST /api/payments**
+**POST /api/v1/payments**
 
 Process a payment with signature verification.
 
@@ -78,26 +100,30 @@ Request body:
 }
 ```
 
-**GET /api/payments/:id?caller=G...**
+**GET /api/v1/payments/:id?caller=G...**
 
 Retrieve a payment record by order ID.
 
 Query parameters:
 - `caller` (required): Address requesting the record
 
-**GET /api/payments?merchant=G...**
+**GET /api/v1/payments?merchant=G...**
 
 List merchant payment history with filtering/pagination.
 
 Query parameters:
 - `merchant` (required): Merchant address
 - `cursor` (optional): Pagination cursor
-- `limit` (optional): Max results (default 10, max 100)
+- `limit` (optional): Max results (default 10). Capped at `MAX_PAGE_SIZE` (default 100). If `limit` exceeds the cap, the request is rejected with HTTP 422.
 - `date_start`, `date_end` (optional): Unix timestamp range
 - `amount_min`, `amount_max` (optional): Amount range
 - `status` (optional): "Any", "Completed", "PartiallyRefunded", "FullyRefunded"
 - `sort_field` (optional): "Date" or "Amount"
 - `sort_order` (optional): "Ascending" or "Descending"
+
+## Request Body Size Limit
+
+JSON request bodies are limited to **64kb**. Requests with a larger body are rejected with HTTP 413 (Payload Too Large).
 
 ## Error Responses
 
@@ -116,5 +142,6 @@ HTTP status codes map to contract errors:
 - 403: Unauthorized
 - 404: Resource not found (Merchant/Payment/Refund/Multisig)
 - 409: Resource conflict (AlreadyExists, AlreadyCompleted)
-- 422: Invalid input or state (InvalidAmount, PaymentExpired, RefundWindowExpired, etc.)
+- 413: Request body exceeds the 64kb limit
+- 422: Invalid input or state (InvalidAmount, PaymentExpired, RefundWindowExpired, `limit` exceeding `MAX_PAGE_SIZE`, etc.)
 - 500: Internal server error

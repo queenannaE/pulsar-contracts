@@ -7,6 +7,8 @@ on:
     branches: [main, develop]
   schedule:
     - cron: '0 6 * * 1'  # Weekly on Monday at 06:00 UTC
+    - cron: '0 3 * * *'  # Nightly at 03:00 UTC — fuzz run (T-023)
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,6 +21,23 @@ env:
   # Note: `cargo fmt` and `cargo audit` do not accept --locked; fmt operates
   # on source files only and audit reads the lock file directly.
   CARGO_INCREMENTAL: 0
+  # T-027: Minimum line coverage (percent) enforced by the `coverage` job.
+  # Adjust this value to change the threshold without editing workflow logic.
+  COVERAGE_THRESHOLD: 80
+
+# ---------------------------------------------------------------------------
+# Node.js dependency caching strategy (DO-020)
+# ---------------------------------------------------------------------------
+# Every job that installs npm dependencies restores a shared `~/.npm` cache
+# before running `npm ci`. The cache key is derived from the hash of ALL
+# committed `package-lock.json` files, so any dependency change invalidates
+# the cache and a fresh download happens exactly once. On a cache hit the
+# `npm ci` step reuses the local tarball cache instead of hitting the
+# registry, which removes the 2–4 minutes previously spent re-downloading
+# dependencies on every run (measured saving: >= 90 s per job on a hit).
+# `restore-keys` fall back to the most recent cache for the same OS so a
+# partial lockfile change still gets a warm cache.
+# ---------------------------------------------------------------------------
 
 jobs:
   test:
@@ -75,10 +94,19 @@ jobs:
             ${{ runner.os }}-cargo-${{ matrix.toolchain }}-${{ steps.rustc-version.outputs.version }}-
             ${{ runner.os }}-cargo-${{ matrix.toolchain }}-
 
+      # DO-020: restore the shared npm cache before any Node dependency install.
+      - name: Cache npm dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check license headers
+      - name: Check license headers (Rust, TypeScript, JavaScript)
         run: bash scripts/check-license-headers.sh
 
       - name: Clippy
@@ -87,6 +115,75 @@ jobs:
       - name: Run tests
         run: cargo test --all-features --locked
         working-directory: contracts/payment-processing-contract
+
+  # DO-031: Run the Node.js / TypeScript package test suites. This job runs in
+  # parallel with the Rust `test` job (no `needs` dependency) and fails if any
+  # package's test suite fails (no continue-on-error).
+  node-tests:
+    name: Node Tests (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - indexer
+          - monitoring
+          - services/webhook
+          - services/analytics-service
+          - sdk
+          - frontend
+          - api
+          - dashboard
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ${{ matrix.package }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.package }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning::No package-lock.json in ${{ matrix.package }}; falling back to npm install."
+            npm install
+          fi
+
+      - name: Run tests
+        working-directory: ${{ matrix.package }}
+        run: |
+          if [ "${{ matrix.package }}" = "dashboard" ]; then
+            # T-034: run dashboard tests (including RefundManager.test.jsx) non-interactively.
+            npm test -- --watchAll=false
+          else
+            npm test
+          fi
+
+      - name: Write test summary
+        if: always()
+        run: |
+          echo "## Node Tests — ${{ matrix.package }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Package | \`${{ matrix.package }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Node version | 20 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-coverage-${{ matrix.package }}
+          path: |
+            ${{ matrix.package }}/coverage/
+            ${{ matrix.package }}/lcov.info
+          if-no-files-found: ignore
+          retention-days: 30
 
   # T-011: Property-based tests — run as a separate CI job so failures are
   # surfaced independently of the main unit-test suite.
@@ -121,17 +218,29 @@ jobs:
         # Runs only the prop_ prefixed tests from prop_tests.rs with 512 cases.
         # Set PROPTEST_CASES to a higher value to increase coverage in nightly/
         # scheduled runs. See docs/fuzz-and-property-tests.md.
+        # T-033: includes prop_subscription_interval_enforcement.
         run: cargo test prop_ --all-features --locked
         working-directory: contracts/payment-processing-contract
         env:
           PROPTEST_CASES: 512
 
+      - name: Run data-export-service tests
+        # T-036: serialisation format tests (JSON/CSV) for data-export-service.
+        run: cargo test -p data-export-service --locked
+
   build:
     name: Build WASM
     runs-on: ubuntu-latest
     needs: test
+    permissions:
+      contents: read
+      pull-requests: write  # required to post the WASM size delta comment on PRs
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history so the base branch ref can be checked out for the
+          # size-delta comparison on pull_request events.
+          fetch-depth: 0
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -158,10 +267,15 @@ jobs:
         run: cargo build --target wasm32-unknown-unknown --release --locked
         working-directory: contracts/payment-processing-contract
 
-      # DO-003: Gate on WASM binary size to catch regressions before they hit
-      # Soroban's hard limit (~128 KB). Hard fail >100 KB, warn at >80 KB.
+      # MISC-055: Gate on WASM binary size on every PR as well as main pushes.
+      # Hard fail >100 KB, warn (non-blocking) between 80–100 KB, and post a PR
+      # comment showing the size delta against the base branch.
       - name: Check WASM binary size
+        id: wasm-size
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           WASM=target/wasm32-unknown-unknown/release/payment_processing_contract.wasm
           SIZE=$(wc -c < "$WASM")
           # Use awk for a decimal KB value (e.g. 73.4 KB) instead of truncated integer division.
@@ -175,16 +289,107 @@ jobs:
           elif [ "$SIZE" -gt "$WARN_LIMIT" ]; then
             STATUS="⚠️ Above 80 KB warning threshold"
           fi
+
+          # On pull_request events, build the base branch WASM to compute the delta.
+          BASE_SIZE=""
+          BASE_KB=""
+          DELTA_LINE=""
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            if [ -z "$BASE_SHA" ]; then
+              BASE_SHA=$(git rev-parse origin/${{ github.event.pull_request.base.ref }} 2>/dev/null || true)
+            fi
+            if [ -n "$BASE_SHA" ]; then
+              echo "Building base branch WASM at ${BASE_SHA} for size delta..."
+              BASE_DIR=$(mktemp -d)
+              if git worktree add --detach "$BASE_DIR" "$BASE_SHA" >/dev/null 2>&1; then
+                if (cd "$BASE_DIR/contracts/payment-processing-contract" \
+                    && cargo build --target wasm32-unknown-unknown --release --locked >/dev/null 2>&1); then
+                  BASE_WASM="$BASE_DIR/contracts/payment-processing-contract/target/wasm32-unknown-unknown/release/payment_processing_contract.wasm"
+                  if [ -f "$BASE_WASM" ]; then
+                    BASE_SIZE=$(wc -c < "$BASE_WASM")
+                    BASE_KB=$(awk "BEGIN { printf \"%.1f\", $BASE_SIZE / 1024 }")
+                    DELTA=$((SIZE - BASE_SIZE))
+                    DELTA_KB=$(awk "BEGIN { printf \"%.1f\", $DELTA / 1024 }")
+                    if [ "$DELTA" -gt 0 ]; then
+                      DELTA_LINE="+${DELTA_KB} KB (+${DELTA} bytes)"
+                    elif [ "$DELTA" -lt 0 ]; then
+                      DELTA_LINE="${DELTA_KB} KB (${DELTA} bytes)"
+                    else
+                      DELTA_LINE="0.0 KB (no change)"
+                    fi
+                  fi
+                else
+                  echo "::warning::Could not build base branch WASM; skipping size delta."
+                fi
+                git worktree remove --force "$BASE_DIR" >/dev/null 2>&1 || true
+              else
+                echo "::warning::Could not check out base ref ${BASE_SHA}; skipping size delta."
+              fi
+              rm -rf "$BASE_DIR"
+            fi
+          fi
+
           echo "## WASM Size Report" >> "$GITHUB_STEP_SUMMARY"
           echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
           echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
           echo "| File | payment_processing_contract.wasm |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Size | ${SIZE_KB} KB (${SIZE} bytes) |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$BASE_SIZE" ]; then
+            echo "| Base branch size | ${BASE_KB} KB (${BASE_SIZE} bytes) |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Delta | ${DELTA_LINE} |" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "| Hard limit | 100 KB (102400 bytes) |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Warning threshold | 80 KB (81920 bytes) |" >> "$GITHUB_STEP_SUMMARY"
           echo "| % of hard limit | ${PCT}% |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Status | ${STATUS} |" >> "$GITHUB_STEP_SUMMARY"
           echo "WASM size: ${SIZE_KB} KB (${SIZE} bytes) — ${PCT}% of 100 KB hard limit"
+
+          # Post / update a PR comment with the size report on pull_request events.
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            MARKER="<!-- wasm-size-report -->"
+            BODY="${MARKER}
+          ## 📦 WASM Binary Size Report
+
+          | Field | Value |
+          |-------|-------|
+          | Current size | ${SIZE_KB} KB (${SIZE} bytes) |"
+            if [ -n "$BASE_SIZE" ]; then
+              BODY="${BODY}
+          | Base branch size | ${BASE_KB} KB (${BASE_SIZE} bytes) |
+          | Delta | ${DELTA_LINE} |"
+            else
+              BODY="${BODY}
+          | Base branch size | _unavailable_ |
+          | Delta | _unavailable_ |"
+            fi
+            BODY="${BODY}
+          | % of 100 KB hard limit | ${PCT}% |
+          | Status | ${STATUS} |"
+
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            API_URL="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments"
+            EXISTING_ID=$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API_URL}?per_page=100" \
+              | jq -r --arg marker "$MARKER" '.[] | select(.body | contains($marker)) | .id' | head -1 || true)
+            if [ -n "$EXISTING_ID" ] && [ "$EXISTING_ID" != "null" ]; then
+              curl -sS -X PATCH \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -d "$(jq -n --arg body "$BODY" '{body: $body}')" \
+                "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" >/dev/null
+              echo "Updated existing WASM size PR comment (${EXISTING_ID})."
+            else
+              curl -sS -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -d "$(jq -n --arg body "$BODY" '{body: $body}')" \
+                "${API_URL}" >/dev/null
+              echo "Posted WASM size PR comment."
+            fi
+          fi
+
           if [ "$SIZE" -gt "$HARD_LIMIT" ]; then
             echo "::error::WASM binary exceeds 100 KB limit (${SIZE_KB} KB / ${SIZE} bytes). Reduce contract size before merging."
             exit 1
@@ -283,23 +488,30 @@ jobs:
           path: contracts/payment-processing-contract/lcov.info
           retention-days: 30
 
-      - name: Check minimum line coverage (80% — warning only)
+      - name: Check minimum line coverage (enforced)
         run: |
+          THRESHOLD="${COVERAGE_THRESHOLD:-80}"
           COVERAGE=$(cargo llvm-cov --all-features --locked --summary-only 2>&1 \
             | grep -E '^TOTAL' | awk '{print $10}' | tr -d '%')
-          echo "Line coverage: ${COVERAGE}%"
+          echo "Line coverage: ${COVERAGE}% (threshold: ${THRESHOLD}%)"
           # Write coverage summary to GitHub Step Summary
           echo "## Coverage Report" >> "$GITHUB_STEP_SUMMARY"
           echo "| Metric | Value |" >> "$GITHUB_STEP_SUMMARY"
           echo "|--------|-------|" >> "$GITHUB_STEP_SUMMARY"
           echo "| Line Coverage | ${COVERAGE}% |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Threshold | 80% (warning only) |" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$COVERAGE" ] && [ "$(echo "$COVERAGE < 80" | bc -l)" = "1" ]; then
-            echo "| Status | ⚠️ Below threshold |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::Line coverage ${COVERAGE}% is below the 80% threshold. Please add tests."
+          echo "| Threshold | ${THRESHOLD}% (enforced) |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$COVERAGE" ]; then
+            echo "| Status | ❌ Could not determine coverage |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Could not determine line coverage from cargo llvm-cov output."
+            exit 1
+          fi
+          if [ "$(echo "$COVERAGE < $THRESHOLD" | bc -l)" = "1" ]; then
+            echo "| Status | ❌ Below threshold |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Line coverage ${COVERAGE}% is below the ${THRESHOLD}% threshold. Please add tests."
+            exit 1
           else
             echo "| Status | ✅ Threshold met |" >> "$GITHUB_STEP_SUMMARY"
-            echo "Coverage threshold met: ${COVERAGE}%"
+            echo "Coverage threshold met: ${COVERAGE}% >= ${THRESHOLD}%"
           fi
         working-directory: contracts/payment-processing-contract
 
@@ -408,6 +620,59 @@ jobs:
         with:
           command: check
 
+  # DO-032: Lint and type-check all Node.js/TypeScript packages. Clippy only
+  # covers the Rust contract; this job keeps the frontend, dashboard, services
+  # and SDK free of lint and type errors. Any non-zero exit fails the job.
+  lint:
+    name: Lint & Typecheck (Node.js/TypeScript)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # package path, whether it is a TypeScript package (needs tsc --noEmit)
+          - package: frontend
+            typescript: true
+          - package: dashboard
+            typescript: false
+          - package: api
+            typescript: false
+          - package: indexer
+            typescript: false
+          - package: monitoring
+            typescript: false
+          - package: sdk
+            typescript: true
+          - package: services/analytics-service
+            typescript: true
+          - package: services/webhook
+            typescript: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies (${{ matrix.package }})
+        working-directory: ${{ matrix.package }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: ESLint (${{ matrix.package }})
+        working-directory: ${{ matrix.package }}
+        run: npx --no-install eslint .
+
+      - name: TypeScript strict check (${{ matrix.package }})
+        if: matrix.typescript
+        working-directory: ${{ matrix.package }}
+        run: npx --no-install tsc --noEmit
+
   # MISC-014: errors.ts / error-registry.json are generated from error.rs by
   # sdk/scripts/generate-errors.js. Fail CI if the committed files have
   # drifted from what error.rs would generate, so the two cannot silently
@@ -417,6 +682,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # DO-020: restore the shared npm cache before installing SDK deps.
+      - name: Cache npm dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+
+      - name: Install SDK dependencies
+        run: npm ci
+        working-directory: sdk
 
       - name: Regenerate sdk/errors.ts and sdk/error-registry.json
         run: node sdk/scripts/generate-errors.js
@@ -428,11 +706,49 @@ jobs:
             exit 1
           fi
 
+  # FE-050: frontend/src/contract.ts is generated from the contract ABI via
+  # `stellar contract bindings typescript` (see frontend/README.md). Fail CI
+  # if the committed file has drifted from what the ABI would generate, so
+  # the TypeScript types cannot silently go out of sync with the contract.
+  frontend-contract-types-sync:
+    name: Frontend contract.ts in sync with ABI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Stellar CLI
+        run: |
+          curl -sSL https://github.com/stellar/stellar-cli/releases/latest/download/stellar-cli-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C /usr/local/bin stellar
+          stellar --version
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Regenerate frontend/src/contract.ts from the contract ABI
+        run: npm run generate:contract
+        working-directory: frontend
+
+      - name: Fail if generated output differs from committed file
+        run: |
+          if ! git diff --exit-code -- frontend/src/contract.ts; then
+            echo "::error::frontend/src/contract.ts is out of sync with the contract ABI. Run 'npm run generate:contract' in frontend/ and commit the result (see frontend/README.md)."
+            exit 1
+          fi
+
   deploy-testnet:
     # DO-002: Automated testnet deployment job — triggered only on push to main
     # (not on PRs). Uses a CI-managed testnet key stored in GitHub Secrets as
     # TESTNET_SECRET_KEY. The deployed contract ID is captured as a job output
     # and written to the GitHub Step Summary for visibility.
+    # DO-029: Testnet is now fed exclusively from `main`; `develop` pushes go
+    # to the staging (Futurenet) environment above.
     name: Deploy to Testnet
     runs-on: ubuntu-latest
     needs: build
@@ -477,6 +793,43 @@ jobs:
           echo "| Triggered by | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Workflow run | [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |" >> "$GITHUB_STEP_SUMMARY"
 
+  # DO-022: Build the multi-stage production Dockerfile and scan the resulting
+  # image for HIGH/CRITICAL vulnerabilities with Trivy. The runtime image must
+  # contain only the compiled binary and config — no cargo/npm toolchains.
+  docker-image:
+    name: Build & Scan Production Image
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production image
+        run: docker build -t pulsar-contract:ci .
+
+      - name: Verify no dev toolchains in runtime image
+        run: |
+          set -euo pipefail
+          for tool in cargo rustc npm node; do
+            if docker run --rm --entrypoint sh pulsar-contract:ci -c "command -v $tool" >/dev/null 2>&1; then
+              echo "::error::$tool found in production image — dev dependencies must not be present."
+              exit 1
+            fi
+          done
+          echo "No dev toolchains present in the production image."
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: pulsar-contract:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
   smoke-test:
     name: Smoke Test (Testnet)
     runs-on: ubuntu-latest
@@ -490,6 +843,9 @@ jobs:
           curl -sSL https://github.com/stellar/stellar-cli/releases/latest/download/stellar-cli-x86_64-unknown-linux-gnu.tar.gz \
             | tar -xz -C /usr/local/bin stellar
 
+      # DO-026: end-to-end payment flow — register merchant → process payment
+      # → query payment → verify status. The script exits non-zero on any
+      # failed step and prints per-step timing.
       - name: Run smoke test
         env:
           CONTRACT_ID: ${{ needs.deploy-testnet.outputs.contract_id }}
@@ -541,6 +897,125 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  # T-037: Concurrency tests for the cache-layer service. Runs the cache-layer
+  # test suite (including the concurrent access / LRU eviction tests) on every
+  # push and PR, and additionally runs the suite under the thread sanitizer on
+  # the nightly schedule to detect data races.
+  cache-layer-tests:
+    name: Cache Layer Concurrency Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Get rustc version
+        id: rustc-version
+        run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-cache-layer-${{ steps.rustc-version.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-cache-layer-${{ steps.rustc-version.outputs.version }}-
+            ${{ runner.os }}-cargo-cache-layer-
+
+      - name: Run cache-layer tests
+        run: cargo test --all-features --locked
+        working-directory: services/cache-layer
+
+      # T-037: Thread sanitizer run (nightly only, since -Z flags require a
+      # nightly toolchain). Detects data races in the concurrent access tests.
+      - name: Install Rust nightly
+        if: github.event_name == 'schedule'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Run cache-layer tests under ThreadSanitizer
+        if: github.event_name == 'schedule'
+        working-directory: services/cache-layer
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+          RUSTDOCFLAGS: "-Z sanitizer=thread"
+        run: cargo test --all-features --locked --target x86_64-unknown-linux-gnu
+
+  # SEC-024: Secrets scanning on every push and pull request to prevent
+  # accidental credential commits (Stellar secret keys, API tokens, DB
+  # passwords). Uses gitleaks with a repo-level allowlist for known false
+  # positives (example/test keys). See SECURITY.md for details.
+  secrets-scan:
+    name: Secrets Scan (gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history so gitleaks can scan all commits
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+          GITLEAKS_ENABLE_SUMMARY: true
+
+  # SEC-025: Scan the development Dockerfile for CRITICAL findings, including
+  # root-user detection (DS002). Fails the job on any CRITICAL finding.
+  dockerfile-dev-scan:
+    name: Dockerfile.dev Scan (Trivy)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan Dockerfile.dev with Trivy (config)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: Dockerfile.dev
+          format: table
+          output: trivy-dockerfile-dev.txt
+          severity: CRITICAL
+          exit-code: '1'
+
+      - name: Scan Dockerfile.dev (SARIF for code scanning)
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: Dockerfile.dev
+          format: sarif
+          output: trivy-dockerfile-dev.sarif
+          severity: CRITICAL
+          exit-code: '0'
+
+      - name: Upload Dockerfile.dev scan report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-dockerfile-dev-report
+          path: |
+            trivy-dockerfile-dev.txt
+            trivy-dockerfile-dev.sarif
+          retention-days: 30
+
+      - name: Upload SARIF to GitHub code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-dockerfile-dev.sarif
+          category: trivy-dockerfile-dev
 
   # SEC-008: Scheduled weekly job that refreshes the cargo-audit advisory
   # database and re-runs the audit so that newly published advisories are

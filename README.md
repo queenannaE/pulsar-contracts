@@ -9,6 +9,11 @@ Pulsar is a comprehensive payment-processing smart contract for the Stellar Soro
 
 ---
 
+## Security and Rewards
+
+See the [Security Policy](SECURITY.md) for private vulnerability reporting,
+coordinated disclosure, and the current [rewards and recognition policy](SECURITY.md#rewards).
+
 ## SDK & Integrator Resources
 
 | Resource | Description |
@@ -18,6 +23,7 @@ Pulsar is a comprehensive payment-processing smart contract for the Stellar Soro
 | [Contract ABI (JSON)](docs/contract-abi.json) | Machine-readable ABI for tooling and code generation |
 | [Idempotency Guide](docs/IDEMPOTENCY_GUIDE.md) | Handling network retries and `PaymentAlreadyExists` safely |
 | [Subscription Guide](docs/SUBSCRIPTION_GUIDE.md) | Recurring-payment lifecycle and the off-chain scheduler requirements |
+| [Privacy & GDPR Considerations](docs/PRIVACY.md) | On-chain personal data, controller/processor roles, legal basis, data subject rights, and integrator recommendations |
 
 ---
 
@@ -45,6 +51,8 @@ Pulsar is a comprehensive payment-processing smart contract for the Stellar Soro
 - [Storage Costs](#storage-costs)
 - [Roadmap](#roadmap)
 - [Known Limitations](#known-limitations)
+- [Security and Rewards](#security-and-rewards)
+- [Privacy & GDPR](#privacy--gdpr)
 - [Security](#security)
 - [Contributing](#contributing)
 - [Code of Conduct](#code-of-conduct)
@@ -781,6 +789,7 @@ The contract implements a **hybrid analytics approach**:
 | `admin_transferred` | `transfer_admin` — payload: `(current_admin, new_admin)` |
 | `merchant_registered` | `register_merchant` |
 | `merchant_deactivated` | `deactivate_merchant` — payload: `(merchant_address, caller)` |
+| `merchant_tier_changed` | `set_merchant_tier` — payload: `(merchant_address, old_tier, new_tier, changed_by)` |
 | `payment_processed` | `process_payment_with_signature` |
 | `refund_initiated` | `initiate_refund` |
 | `refund_approved` | `approve_refund` |
@@ -1009,6 +1018,17 @@ all tracked deployments.
 
 ---
 
+## Privacy & GDPR
+
+Stellar public key addresses stored by the contract (payer, merchant) may be
+linkable to natural persons depending on jurisdiction. See
+[docs/PRIVACY.md](docs/PRIVACY.md) for what personal data is stored on-chain,
+the data controller/processor roles, the legal basis for processing, data
+subject rights, the right-to-erasure limitation of immutable on-chain data,
+and recommendations for integrators.
+
+---
+
 ## Security
 
 Found a vulnerability? **Do not open a public issue.** Report it privately via
@@ -1036,7 +1056,11 @@ details, what counts as a valid report, and the full
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), including the
+[Adding a Contract Function](CONTRIBUTING.md#adding-a-contract-function)
+guide and the
+[Adding / updating a translation](CONTRIBUTING.md#adding--updating-a-translation)
+guide for frontend i18n contributions.
 
 The `main` branch is protected: all changes require a pull request with at
 least 1 approving review and all CI checks passing. Direct pushes and

@@ -19,7 +19,7 @@ use crate::{
         MerchantCategory, PaymentFilter, PaymentOrder, PaymentStatus, RefundStatus, SortField,
         SortOrder, StatusFilter, SubscriptionPlan,
     },
-    PaymentContract, PaymentContractClient,
+    PaymentContract, PaymentContractClient, MAX_CLEANUP_PERIOD, MIN_CLEANUP_PERIOD,
 };
 
 use soroban_sdk::xdr::ToXdr;
@@ -105,6 +105,22 @@ fn admins(env: &Env, admin: &Address) -> Vec<Address> {
     vec![env, admin.clone()]
 }
 
+/// SC-050: Collect all `payment_archived` events emitted after `start_index`,
+/// returning `(order_id, cleanup_timestamp)` for each one.
+fn payment_archived_events(env: &Env, start_index: usize) -> Vec<(Bytes, u64)> {
+    let topic = soroban_sdk::Symbol::new(env, "payment_archived");
+    let all = env.events().all();
+    let mut result = Vec::new(env);
+    for i in start_index..all.len() {
+        let (_contract, topics, data) = all.get(i).unwrap();
+        if topics.len() > 0 && topics.get(0).unwrap() == topic.clone().into() {
+            let (order_id, timestamp): (Bytes, u64) = data.try_into().unwrap();
+            result.push_back((order_id, timestamp));
+        }
+    }
+    result
+}
+
 // ── Admin tests ───────────────────────────────────────────────────────────────
 
 #[test]
@@ -138,6 +154,41 @@ fn test_transfer_admin_success() {
     // new_admin succeeds
     let count = client.cleanup_expired_payments(&admins(&env, &new_admin));
     assert_eq!(count, 0);
+}
+
+/// SC-049: calling `transfer_admin` with `new_admin == current_admin` is a
+/// no-op. It must either succeed idempotently or return a defined error, and
+/// in both cases the stored admin (and `AdminConfig.admins[0]`) must remain
+/// the original admin so the two cannot diverge.
+#[test]
+fn test_transfer_admin_to_self() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    // Self-transfer: either an idempotent success or a defined PaymentError.
+    match client.try_transfer_admin(&admin, &admin) {
+        Ok(_) => {}
+        Err(Ok(err)) => {
+            // Any defined contract error is acceptable; a panic/trap is not.
+            let _ = err;
+        }
+        Err(Err(_)) => panic!("transfer_admin to self must not trap"),
+    }
+
+    // The admin key must be unchanged: the original admin still passes the
+    // admin-gated action, and a different address is still rejected.
+    let count = client.cleanup_expired_payments(&admins(&env, &admin));
+    assert_eq!(count, 0);
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_cleanup_expired_payments(&admins(&env, &stranger)),
+        Err(Ok(PaymentError::Unauthorized))
+    );
+
+    // AdminConfig.admins[0] must still equal the stored admin.
+    let config = client.get_admin_config();
+    assert_eq!(config.admins.get(0).unwrap(), admin);
 }
 
 #[test]
@@ -201,6 +252,136 @@ fn test_upgrade_non_admin_fails() {
         client.try_upgrade(&non_admin, &dummy_hash),
         Err(Ok(PaymentError::Unauthorized))
     );
+}
+
+// ── SC-054: contract version bump on upgrade ─────────────────────────────────
+
+/// SC-054: upgrade_contract() must bump the stored contract version by one.
+#[test]
+fn test_upgrade_contract_bumps_version() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(client.get_version(), 1);
+
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+    client.upgrade_contract(&admins(&env, &admin), &new_wasm_hash);
+
+    assert_eq!(client.get_version(), 2);
+}
+
+/// SC-054: repeated upgrades must keep incrementing the version.
+#[test]
+fn test_upgrade_contract_bumps_version_repeatedly() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    let hash_a = BytesN::from_array(&env, &[1u8; 32]);
+    let hash_b = BytesN::from_array(&env, &[2u8; 32]);
+    client.upgrade_contract(&admins(&env, &admin), &hash_a);
+    assert_eq!(client.get_version(), 2);
+    client.upgrade_contract(&admins(&env, &admin), &hash_b);
+    assert_eq!(client.get_version(), 3);
+}
+
+/// SC-054: upgrade_contract() must emit a contract_upgraded event carrying the
+/// old and new version numbers.
+#[test]
+fn test_upgrade_contract_emits_event_with_versions() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    let before = env.events().all().len();
+    let new_wasm_hash = BytesN::from_array(&env, &[3u8; 32]);
+    client.upgrade_contract(&admins(&env, &admin), &new_wasm_hash);
+
+    let events = env.events().all();
+    assert!(
+        events.len() > before,
+        "contract_upgraded event must be emitted"
+    );
+
+    // The most recent event must carry (old_version, new_version) = (1, 2).
+    let (_, _, data) = events.get(events.len() - 1).unwrap();
+    let (old_version, new_version): (u32, u32) = data.try_into_val(&env).unwrap();
+    assert_eq!(old_version, 1);
+    assert_eq!(new_version, 2);
+}
+
+/// SC-054: upgrade_contract() must be admin-only.
+#[test]
+fn test_upgrade_contract_non_admin_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    let new_wasm_hash = BytesN::from_array(&env, &[4u8; 32]);
+    assert_eq!(
+        client.try_upgrade_contract(&admins(&env, &non_admin), &new_wasm_hash),
+        Err(Ok(PaymentError::Unauthorized))
+    );
+    // Version must be unchanged after a rejected upgrade.
+    assert_eq!(client.get_version(), 1);
+}
+
+/// SC-054: set_contract_version() must let the admin set an explicit version
+/// (used after a manual upgrade) and emit the contract_upgraded event.
+#[test]
+fn test_set_contract_version_success() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    let before = env.events().all().len();
+    client.set_contract_version(&admins(&env, &admin), &5);
+    assert_eq!(client.get_version(), 5);
+
+    let events = env.events().all();
+    assert!(
+        events.len() > before,
+        "contract_upgraded event must be emitted"
+    );
+    let (_, _, data) = events.get(events.len() - 1).unwrap();
+    let (old_version, new_version): (u32, u32) = data.try_into_val(&env).unwrap();
+    assert_eq!(old_version, 1);
+    assert_eq!(new_version, 5);
+}
+
+/// SC-054: set_contract_version() must reject a version that does not move
+/// forward, preventing accidental downgrades.
+#[test]
+fn test_set_contract_version_must_increase() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    assert_eq!(
+        client.try_set_contract_version(&admins(&env, &admin), &1),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+    assert_eq!(
+        client.try_set_contract_version(&admins(&env, &admin), &0),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+    assert_eq!(client.get_version(), 1);
+}
+
+/// SC-054: set_contract_version() must be admin-only.
+#[test]
+fn test_set_contract_version_non_admin_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    assert_eq!(
+        client.try_set_contract_version(&admins(&env, &non_admin), &2),
+        Err(Ok(PaymentError::Unauthorized))
+    );
+    assert_eq!(client.get_version(), 1);
 }
 
 #[test]
@@ -284,6 +465,156 @@ fn test_register_merchant_field_limits() {
     let m6 = Address::generate(&env);
     assert_eq!(
         client.try_register_merchant(&m6, &str(&env, "Store"), &str(&env, "desc"), &str(&env, &"c".repeat(129)), &MerchantCategory::Retail, &None),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: merchant name, description, and contact_info must be bounded to
+/// prevent storage bloat and excessive WASM execution cost.
+#[test]
+fn test_register_merchant_name_length_limit() {
+    let (env, client) = setup();
+
+    // Exactly 100 bytes must be accepted.
+    let m_ok = Address::generate(&env);
+    client.register_merchant(
+        &m_ok,
+        &str(&env, &"n".repeat(100)),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // 101 bytes must be rejected with InvalidInput.
+    let m_bad = Address::generate(&env);
+    assert_eq!(
+        client.try_register_merchant(
+            &m_bad,
+            &str(&env, &"n".repeat(101)),
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: merchant description must be bounded to 500 bytes.
+#[test]
+fn test_register_merchant_description_length_limit() {
+    let (env, client) = setup();
+
+    // Exactly 500 bytes must be accepted.
+    let m_ok = Address::generate(&env);
+    client.register_merchant(
+        &m_ok,
+        &str(&env, "Store"),
+        &str(&env, &"d".repeat(500)),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // 501 bytes must be rejected with InvalidInput.
+    let m_bad = Address::generate(&env);
+    assert_eq!(
+        client.try_register_merchant(
+            &m_bad,
+            &str(&env, "Store"),
+            &str(&env, &"d".repeat(501)),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: merchant contact_info must be bounded to 200 bytes.
+#[test]
+fn test_register_merchant_contact_length_limit() {
+    let (env, client) = setup();
+
+    // Exactly 200 bytes must be accepted.
+    let m_ok = Address::generate(&env);
+    client.register_merchant(
+        &m_ok,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, &"c".repeat(200)),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // 201 bytes must be rejected with InvalidInput.
+    let m_bad = Address::generate(&env);
+    assert_eq!(
+        client.try_register_merchant(
+            &m_bad,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &str(&env, &"c".repeat(201)),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-022: update_merchant must enforce the same length limits as registration.
+#[test]
+fn test_update_merchant_length_limits() {
+    let (env, client) = setup();
+    let merchant = Address::generate(&env);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+
+    // Values at the exact limits must be accepted.
+    client.update_merchant(
+        &merchant,
+        &str(&env, &"n".repeat(100)),
+        &str(&env, &"d".repeat(500)),
+        &str(&env, &"c".repeat(200)),
+    );
+
+    // Over-length name must be rejected.
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, &"n".repeat(101)),
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Over-length description must be rejected.
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, &"d".repeat(501)),
+            &str(&env, "c@c.com"),
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Over-length contact_info must be rejected.
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &str(&env, &"c".repeat(201)),
+        ),
         Err(Ok(PaymentError::InvalidInput))
     );
 }
@@ -588,6 +919,34 @@ fn test_payment_expired_fails() {
     );
 }
 
+/// T-031: ADR 0004 documents that `expires_at = 0` means "never expires".
+/// A payment with `expires_at = 0` must be accepted regardless of ledger time.
+#[test]
+fn test_payment_with_no_expiry() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    // Advance ledger time significantly before processing the payment.
+    env.ledger().with_mut(|l| l.timestamp = 10_000_000);
+
+    let mut order = make_order(&env, &merchant, &payer, &token);
+    order.expires_at = 0;
+    let (_pk, sig) = sign_order(&env, &order);
+
+    // Payment must be accepted: expires_at = 0 means "never expires".
+    client.process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.amount, 1000);
+    assert_eq!(record.status, PaymentStatus::Completed);
+}
+
 // ── SC-014: validate_order_id charset and length tests ────────────────────────
 
 /// Helper to attempt a payment with an arbitrary order_id bytes value.
@@ -859,7 +1218,8 @@ fn test_refund_exceeds_payment_fails() {
 fn test_refund_window_expired_fails() {
     let (env, client) = setup();
     let (_admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
-    env.ledger().with_mut(|l| l.timestamp = 2_592_001);
+    // Default window (30 days) + grace buffer (1 hour) = 2_595_600; one second past.
+    env.ledger().with_mut(|l| l.timestamp = 2_595_601);
     assert_eq!(
         client.try_initiate_refund(&payer, &bytes(&env, "REFUND_001"), &bytes(&env, "ORDER_001"), &500, &str(&env, "Late")),
         Err(Ok(PaymentError::RefundWindowExpired))
@@ -926,6 +1286,157 @@ fn test_refund_within_grace_buffer_succeeds() {
     );
     let status = client.get_refund_status(&bytes(&env, "REFUND_GRACE"));
     assert_eq!(status, RefundStatus::Pending);
+}
+
+// ── SC-055: configurable refund window / grace buffer ────────────────────────
+
+/// Defaults must match the previously hardcoded constants (30 days + 1 hour).
+#[test]
+fn test_refund_window_defaults() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    let (window, grace) = client.get_refund_window();
+    assert_eq!(window, 2_592_000);
+    assert_eq!(grace, 3_600);
+}
+
+/// A custom window set by the admin must be honoured by initiate_refund.
+#[test]
+fn test_custom_refund_window_accepted_within_window() {
+    let (env, client) = setup();
+    let (admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+
+    // 7-day window with a 10-minute grace buffer.
+    client.set_refund_window(&admins(&env, &admin), &604_800, &600);
+    let (window, grace) = client.get_refund_window();
+    assert_eq!(window, 604_800);
+    assert_eq!(grace, 600);
+
+    // Day 6 is inside the custom window.
+    env.ledger().with_mut(|l| l.timestamp = 518_400);
+    client.initiate_refund(
+        &payer,
+        &bytes(&env, "REFUND_CUSTOM_OK"),
+        &bytes(&env, "ORDER_001"),
+        &500,
+        &str(&env, "inside custom window"),
+    );
+    assert_eq!(
+        client.get_refund_status(&bytes(&env, "REFUND_CUSTOM_OK")),
+        RefundStatus::Pending
+    );
+}
+
+/// A custom window must also reject refunds that fall outside it.
+#[test]
+fn test_custom_refund_window_rejected_outside_window() {
+    let (env, client) = setup();
+    let (admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+
+    client.set_refund_window(&admins(&env, &admin), &604_800, &600);
+
+    // Day 8 is past the 7-day window + grace buffer.
+    env.ledger().with_mut(|l| l.timestamp = 691_200);
+    assert_eq!(
+        client.try_initiate_refund(
+            &payer,
+            &bytes(&env, "REFUND_CUSTOM_LATE"),
+            &bytes(&env, "ORDER_001"),
+            &500,
+            &str(&env, "outside custom window"),
+        ),
+        Err(Ok(PaymentError::RefundWindowExpired))
+    );
+}
+
+/// The custom grace buffer boundary must be respected exactly.
+#[test]
+fn test_custom_refund_grace_buffer_boundary() {
+    let (env, client) = setup();
+    let (admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+
+    // 1-day window, 1-hour grace buffer.
+    client.set_refund_window(&admins(&env, &admin), &86_400, &3_600);
+
+    // Exactly at the end of the grace buffer — accepted.
+    env.ledger().with_mut(|l| l.timestamp = 90_000);
+    client.initiate_refund(
+        &payer,
+        &bytes(&env, "REFUND_CUSTOM_BOUNDARY"),
+        &bytes(&env, "ORDER_001"),
+        &500,
+        &str(&env, "at custom boundary"),
+    );
+    assert_eq!(
+        client.get_refund_status(&bytes(&env, "REFUND_CUSTOM_BOUNDARY")),
+        RefundStatus::Pending
+    );
+
+    // One second later — rejected.
+    env.ledger().with_mut(|l| l.timestamp = 90_001);
+    assert_eq!(
+        client.try_initiate_refund(
+            &payer,
+            &bytes(&env, "REFUND_CUSTOM_PAST"),
+            &bytes(&env, "ORDER_001"),
+            &500,
+            &str(&env, "past custom boundary"),
+        ),
+        Err(Ok(PaymentError::RefundWindowExpired))
+    );
+}
+
+/// set_refund_window must be admin-only.
+#[test]
+fn test_set_refund_window_non_admin_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_refund_window(&admins(&env, &non_admin), &604_800, &600),
+        Err(Ok(PaymentError::Unauthorized))
+    );
+}
+
+/// Bounds validation: zero window, zero grace buffer and out-of-range values
+/// must all be rejected with InvalidInput.
+#[test]
+fn test_set_refund_window_bounds_validation() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    // Zero window is invalid.
+    assert_eq!(
+        client.try_set_refund_window(&admins(&env, &admin), &0, &600),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Negative window is invalid.
+    assert_eq!(
+        client.try_set_refund_window(&admins(&env, &admin), &-1, &600),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Negative grace buffer is invalid.
+    assert_eq!(
+        client.try_set_refund_window(&admins(&env, &admin), &604_800, &-1),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Window beyond the maximum allowed is invalid.
+    assert_eq!(
+        client.try_set_refund_window(&admins(&env, &admin), &(i64::MAX), &600),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // A valid configuration still succeeds after the rejected attempts.
+    client.set_refund_window(&admins(&env, &admin), &604_800, &600);
+    let (window, grace) = client.get_refund_window();
+    assert_eq!(window, 604_800);
+    assert_eq!(grace, 600);
 }
 
 /// Refund exactly at the end of the grace buffer (paid_at + REFUND_WINDOW + REFUND_GRACE_BUFFER) — must succeed.
@@ -1032,6 +1543,85 @@ fn test_concurrent_refunds_exceeding_limit_second_rejected() {
         client.try_initiate_refund(&payer, &bytes(&env, "R_RACE_2"), &bytes(&env, "ORDER_001"), &400, &str(&env, "second")),
         Err(Ok(PaymentError::RefundAmountExceedsPayment))
     );
+}
+
+// ── SC-052: refund pagination tests ──────────────────────────────────────────
+
+/// Helper: create `n` pending refunds against ORDER_001 (1 unit each).
+fn setup_refunds(env: &Env, client: &PaymentContractClient, n: u32) -> Address {
+    let (_admin, _merchant, payer, _token) = setup_paid_order(env, client);
+    for i in 0..n {
+        let refund_id = alloc::format!("RF_{:03}", i);
+        client.initiate_refund(
+            &payer,
+            &Bytes::from_slice(env, refund_id.as_bytes()),
+            &bytes(env, "ORDER_001"),
+            &1,
+            &str(env, "reason"),
+        );
+    }
+    payer
+}
+
+#[test]
+fn test_get_refund_page_empty() {
+    let (env, client) = setup();
+    let page = client.get_refund_page(&None, &10);
+    assert_eq!(page.total, 0);
+    assert_eq!(page.records.len(), 0);
+    assert!(page.next_cursor.is_none());
+}
+
+#[test]
+fn test_get_refund_page_bounded() {
+    let (env, client) = setup();
+    setup_refunds(&env, &client, 5);
+    let page = client.get_refund_page(&None, &2);
+    assert_eq!(page.total, 5);
+    assert_eq!(page.records.len(), 2);
+    assert!(page.next_cursor.is_some());
+}
+
+#[test]
+fn test_get_refund_page_cursor_advances() {
+    let (env, client) = setup();
+    setup_refunds(&env, &client, 5);
+
+    let page1 = client.get_refund_page(&None, &2);
+    assert_eq!(page1.records.len(), 2);
+    let cursor1 = page1.next_cursor.clone().unwrap();
+
+    let page2 = client.get_refund_page(&Some(cursor1), &2);
+    assert_eq!(page2.records.len(), 2);
+    // Pages must not overlap.
+    assert_ne!(page1.records.get(0).unwrap().refund_id, page2.records.get(0).unwrap().refund_id);
+    let cursor2 = page2.next_cursor.clone().unwrap();
+
+    let page3 = client.get_refund_page(&Some(cursor2), &2);
+    assert_eq!(page3.records.len(), 1);
+    // Last page must not advertise a further cursor.
+    assert!(page3.next_cursor.is_none());
+}
+
+#[test]
+fn test_get_refund_page_last_page_has_no_cursor() {
+    let (env, client) = setup();
+    setup_refunds(&env, &client, 3);
+    let page = client.get_refund_page(&None, &10);
+    assert_eq!(page.records.len(), 3);
+    assert!(page.next_cursor.is_none());
+}
+
+#[test]
+fn test_get_refund_page_exact_page_boundary() {
+    let (env, client) = setup();
+    setup_refunds(&env, &client, 4);
+    let page1 = client.get_refund_page(&None, &2);
+    assert_eq!(page1.records.len(), 2);
+    let page2 = client.get_refund_page(&page1.next_cursor, &2);
+    assert_eq!(page2.records.len(), 2);
+    // Exactly two full pages — no trailing empty page.
+    assert!(page2.next_cursor.is_none());
 }
 
 // ── Payment history tests ─────────────────────────────────────────────────────
@@ -1158,7 +1748,7 @@ fn test_payer_history_filter_date_range() {
     let o2 = PaymentOrder { order_id: bytes(&env, "D_002"), merchant_address: merchant.clone(), payer: payer.clone(), token: token.clone(), amount: 200, description: str(&env, "d"), expires_at: 0 };
     let (_pk2, sig2) = sign_order(&env, &o2);
     client.process_payment_with_signature(&payer, &o2, &sig2, &zero_key(&env));
-    let filter = PaymentFilter { date_start: Some(500), date_end: Some(2000), amount_min: None, amount_max: None, token: None, status: StatusFilter::Any };
+    let filter = PaymentFilter { date_start: Some(500), date_end: Some(2000), amount_min: None, amount_max: None, tokens: None, status: StatusFilter::Any };
     let page = client.get_payer_payment_history(&payer, &None, &10, &Some(filter), &SortField::Date, &SortOrder::Ascending);
     assert_eq!(page.total, 1);
     assert_eq!(page.records.get(0).unwrap().amount, 100);
@@ -1168,7 +1758,7 @@ fn test_payer_history_filter_date_range() {
 fn test_payer_history_filter_amount_range() {
     let (env, client) = setup();
     let (_admin, _merchant, payer, _token) = setup_payer_history(&env, &client, &[50, 150, 500]);
-    let filter = PaymentFilter { date_start: None, date_end: None, amount_min: Some(100), amount_max: Some(200), token: None, status: StatusFilter::Any };
+    let filter = PaymentFilter { date_start: None, date_end: None, amount_min: Some(100), amount_max: Some(200), tokens: None, status: StatusFilter::Any };
     let page = client.get_payer_payment_history(&payer, &None, &10, &Some(filter), &SortField::Amount, &SortOrder::Ascending);
     assert_eq!(page.total, 1);
     assert_eq!(page.records.get(0).unwrap().amount, 150);
@@ -1355,7 +1945,7 @@ fn test_set_cleanup_period_zero_fails() {
     );
 }
 
-/// T-007: A valid (non-zero) period must be persisted and used by
+/// T-007: A valid (in-range) period must be persisted and used by
 /// `cleanup_expired_payments`.
 /// Closes: <https://github.com/queenannaE/pulsar-contracts/issues/37>
 #[test]
@@ -1364,23 +1954,86 @@ fn test_set_cleanup_period_valid_is_persisted() {
     let (admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
     client.set_payment_cleanup_period(&admins(&env, &admin), &1);
     env.ledger().with_mut(|l| l.timestamp = 100);
+    let before = env.events().all().len();
     let count = client.cleanup_expired_payments(&admins(&env, &admin));
     assert_eq!(count, 1);
     assert_eq!(client.try_get_payment_by_id(&payer, &bytes(&env, "ORDER_001")), Err(Ok(PaymentError::PaymentNotFound)));
+    // SC-050: one payment_archived event must be emitted for the deleted record.
+    let archived = payment_archived_events(&env, before);
+    assert_eq!(archived.len(), 1);
+    let (order_id, timestamp) = archived.get(0).unwrap();
+    assert_eq!(order_id, bytes(&env, "ORDER_001"));
+    assert_eq!(timestamp, 100);
+}
+
+/// SC-048: A cleanup period one second below `MIN_CLEANUP_PERIOD` must be
+/// rejected with `InvalidInput`.
+#[test]
+fn test_set_cleanup_period_below_min_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_payment_cleanup_period(&admins(&env, &admin), &(MIN_CLEANUP_PERIOD - 1)),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-048: A cleanup period one second above `MAX_CLEANUP_PERIOD` must be
+/// rejected with `InvalidInput`.
+#[test]
+fn test_set_cleanup_period_above_max_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_payment_cleanup_period(&admins(&env, &admin), &(MAX_CLEANUP_PERIOD + 1)),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-048: `MIN_CLEANUP_PERIOD` is an inclusive lower bound and must be accepted.
+#[test]
+fn test_set_cleanup_period_at_min_accepted() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.set_payment_cleanup_period(&admins(&env, &admin), &MIN_CLEANUP_PERIOD);
+}
+
+/// SC-048: `MAX_CLEANUP_PERIOD` is an inclusive upper bound and must be accepted.
+#[test]
+fn test_set_cleanup_period_at_max_accepted() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.set_payment_cleanup_period(&admins(&env, &admin), &MAX_CLEANUP_PERIOD);
 }
 
 #[test]
 fn test_cleanup_expired_payments() {
     let (env, client) = setup();
     let (admin, merchant, payer, token) = setup_paid_order(&env, &client);
-    client.set_payment_cleanup_period(&admins(&env, &admin), &3600);
+    client.set_payment_cleanup_period(&admins(&env, &admin), &86_400);
     let order2 = PaymentOrder { order_id: bytes(&env, "ORDER_002"), merchant_address: merchant.clone(), payer: payer.clone(), token: token.clone(), amount: 500, description: str(&env, "desc"), expires_at: 0 };
     client.process_payment_with_signature(&payer, &order2, &zero_sig(&env), &zero_key(&env));
     env.ledger().with_mut(|l| l.timestamp = 7201);
+    let before = env.events().all().len();
     let count = client.cleanup_expired_payments(&admins(&env, &admin));
     assert_eq!(count, 2);
     assert_eq!(client.try_get_payment_by_id(&payer, &bytes(&env, "ORDER_001")), Err(Ok(PaymentError::PaymentNotFound)));
     assert_eq!(client.try_get_payment_by_id(&payer, &bytes(&env, "ORDER_002")), Err(Ok(PaymentError::PaymentNotFound)));
+    // SC-050: one payment_archived event per deleted record, each carrying the
+    // order_id and the cleanup timestamp (now = 7201).
+    let archived = payment_archived_events(&env, before);
+    assert_eq!(archived.len(), 2);
+    for (order_id, timestamp) in archived.iter() {
+        assert!(
+            *order_id == bytes(&env, "ORDER_001") || *order_id == bytes(&env, "ORDER_002"),
+            "unexpected order_id in payment_archived event"
+        );
+        assert_eq!(*timestamp, 7201);
+    }
 }
 
 /// T-012: Some expired, some not — only expired payments are removed.
@@ -1388,11 +2041,11 @@ fn test_cleanup_expired_payments() {
 fn test_cleanup_some_expired_leaves_recent() {
     let (env, client) = setup();
     let (admin, merchant, payer, token) = setup_paid_order(&env, &client);
-    // Set cleanup period to 3600 seconds
-    client.set_payment_cleanup_period(&admins(&env, &admin), &3600);
+    // Set cleanup period to 1 day (the minimum allowed value)
+    client.set_payment_cleanup_period(&admins(&env, &admin), &86_400);
     // Advance time so ORDER_001 (created at t=0) is now past the cleanup period
-    env.ledger().with_mut(|l| l.timestamp = 7201);
-    // Add a second payment at t=7201 — not yet past the cleanup period
+    env.ledger().with_mut(|l| l.timestamp = 86_401);
+    // Add a second payment at t=86_401 — not yet past the cleanup period
     let order_recent = PaymentOrder {
         order_id: bytes(&env, "ORDER_RECENT"),
         merchant_address: merchant.clone(),
@@ -1404,6 +2057,7 @@ fn test_cleanup_some_expired_leaves_recent() {
     };
     client.process_payment_with_signature(&payer, &order_recent, &zero_sig(&env), &zero_key(&env));
     // Only ORDER_001 was created before the cutoff; ORDER_RECENT was just created
+    let before = env.events().all().len();
     let count = client.cleanup_expired_payments(&admins(&env, &admin));
     assert_eq!(count, 1);
     // ORDER_001 should be gone
@@ -1414,6 +2068,12 @@ fn test_cleanup_some_expired_leaves_recent() {
     // ORDER_RECENT should still exist
     let recent = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_RECENT"));
     assert_eq!(recent.amount, 200);
+    // SC-050: exactly one payment_archived event, for ORDER_001 only.
+    let archived = payment_archived_events(&env, before);
+    assert_eq!(archived.len(), 1);
+    let (order_id, timestamp) = archived.get(0).unwrap();
+    assert_eq!(order_id, bytes(&env, "ORDER_001"));
+    assert_eq!(timestamp, 7201);
 }
 
 #[test]
@@ -1532,6 +2192,101 @@ fn test_dispute_refund_unauthorized_fails() {
     // checks caller != refund.initiated_by -> DisputeUnauthorized).
     let result = client.try_dispute_refund(&stranger, &bytes(&env, "REFUND_D3"), &str(&env, "not mine"));
     assert_eq!(result, Err(Ok(PaymentError::DisputeUnauthorized)));
+}
+
+// ── T-021: full lifecycle integration test ────────────────────────────────────
+
+/// T-021: End-to-end lifecycle covering merchant registration → payment →
+/// refund initiation → merchant rejection → payer dispute → admin resolution.
+/// Intermediate state is asserted after every step via `get_payment_by_id` and
+/// `get_refund`.
+#[test]
+fn test_full_payment_refund_dispute_lifecycle() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+
+    // 1. Register merchant.
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Lifecycle Store"),
+        &str(&env, "desc"),
+        &str(&env, "lifecycle@store.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    let m = client.get_merchant(&merchant);
+    assert!(m.active);
+    assert_eq!(m.name, str(&env, "Lifecycle Store"));
+
+    // 2. Process payment.
+    mint(&env, &token, &payer, 5000);
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    client.process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::Completed);
+    assert_eq!(record.amount, 1000);
+    assert_eq!(record.refunded_amount, 0);
+    assert_eq!(record.pending_refund_amount, 0);
+
+    // 3. Initiate refund.
+    let refund_id = bytes(&env, "REFUND_LIFECYCLE");
+    client.initiate_refund(
+        &payer,
+        &refund_id,
+        &bytes(&env, "ORDER_001"),
+        &500,
+        &str(&env, "Customer request"),
+    );
+
+    let refund = client.get_refund(&refund_id);
+    assert_eq!(refund.status, RefundStatus::Pending);
+    assert_eq!(refund.amount, 500);
+    assert_eq!(refund.order_id, bytes(&env, "ORDER_001"));
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::Completed);
+    assert_eq!(record.refunded_amount, 0);
+    assert_eq!(record.pending_refund_amount, 500);
+
+    // 4. Merchant rejects the refund.
+    client.reject_refund(&merchant, &refund_id, &None);
+
+    let refund = client.get_refund(&refund_id);
+    assert_eq!(refund.status, RefundStatus::Rejected);
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::Completed);
+    assert_eq!(record.refunded_amount, 0);
+    assert_eq!(record.pending_refund_amount, 0);
+
+    // 5. Payer disputes the rejection.
+    client.dispute_refund(&payer, &refund_id, &str(&env, "Merchant refused valid refund"));
+
+    let refund = client.get_refund(&refund_id);
+    assert_eq!(refund.status, RefundStatus::Disputed);
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::Completed);
+    assert_eq!(record.refunded_amount, 0);
+    assert_eq!(record.pending_refund_amount, 0);
+
+    // 6. Admin resolves the dispute in the payer's favour.
+    client.resolve_dispute(&admins(&env, &admin), &refund_id, &true);
+
+    let refund = client.get_refund(&refund_id);
+    assert_eq!(refund.status, RefundStatus::Completed);
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::PartiallyRefunded);
+    assert_eq!(record.refunded_amount, 500);
+    assert_eq!(record.pending_refund_amount, 0);
 }
 
 // ── Multisig tests ────────────────────────────────────────────────────────────
@@ -1662,6 +2417,29 @@ fn test_initiate_multisig_duplicate_signer_fails() {
     );
 }
 
+/// SC-051: initiate_multisig_payment must reject a required_signers list
+/// larger than storage::MAX_SIGNERS to avoid excessive storage/resource usage.
+#[test]
+fn test_initiate_multisig_too_many_signers_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+    let order = PaymentOrder { order_id: bytes(&env, "MS_TOOMANY"), merchant_address: merchant.clone(), payer: payer.clone(), token: token.clone(), amount: 1000, description: str(&env, "Multisig order"), expires_at: 0 };
+    let mut signers = Vec::new(&env);
+    for _ in 0..(crate::storage::MAX_SIGNERS + 1) {
+        signers.push_back(Address::generate(&env));
+    }
+    assert_eq!(
+        client.try_initiate_multisig_payment(&payer, &bytes(&env, "MS_TOOMANY"), &order, &signers),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
 /// SC-025: initiate_multisig_payment must reject payments to a deactivated merchant.
 #[test]
 fn test_initiate_multisig_inactive_merchant_fails() {
@@ -1743,6 +2521,82 @@ fn test_multisig_payment_expiry() {
     env.ledger().with_mut(|l| l.timestamp = 86400 + 3601);
     assert_eq!(client.try_sign_multisig_payment(&signer1, &bytes(&env, "MS_EXPIRY")), Err(Ok(PaymentError::PaymentExpired)));
     assert_eq!(client.try_execute_multisig_payment(&signer1, &bytes(&env, "MS_EXPIRY")), Err(Ok(PaymentError::PaymentExpired)));
+}
+
+/// Builds a 2-of-2 multisig payment (`MS_EXP_*`) expiring at the default
+/// 24 h window and returns the participants.
+fn setup_two_signer_multisig(
+    env: &Env,
+    client: &PaymentContractClient,
+    id: &str,
+) -> (Address, Address) {
+    let admin = Address::generate(env);
+    let merchant = Address::generate(env);
+    let signer1 = Address::generate(env);
+    let signer2 = Address::generate(env);
+    let token = create_token(env, &admin);
+    client.set_admin(&admins(env, &admin), &1);
+    client.register_merchant(&merchant, &str(env, "Store"), &str(env, "desc"), &str(env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(env, &token, &signer1, 5000);
+    let order = PaymentOrder {
+        order_id: bytes(env, id),
+        merchant_address: merchant.clone(),
+        payer: signer1.clone(),
+        token: token.clone(),
+        amount: 1000,
+        description: str(env, "Multisig expiry"),
+        expires_at: 0,
+    };
+    let mut signers = Vec::new(env);
+    signers.push_back(signer1.clone());
+    signers.push_back(signer2.clone());
+    env.ledger().set_timestamp(1_000);
+    client.initiate_multisig_payment(&signer1, &bytes(env, id), &order, &signers);
+    (signer1, signer2)
+}
+
+// T-040: a signer cannot add a signature once the payment has expired, even
+// if other signers already signed before expiry.
+#[test]
+fn test_sign_multisig_after_expiry_rejected() {
+    let (env, client) = setup();
+    let (signer1, signer2) = setup_two_signer_multisig(&env, &client, "MS_EXP_SIGN");
+    let id = bytes(&env, "MS_EXP_SIGN");
+
+    // A signature before expiry is accepted.
+    client.sign_multisig_payment(&signer1, &id);
+
+    // Advance the ledger past `expires_at` (created at 1_000 + 86_400 s window).
+    env.ledger().set_timestamp(1_000 + 86_400 + 1);
+
+    assert_eq!(
+        client.try_sign_multisig_payment(&signer2, &id),
+        Err(Ok(PaymentError::PaymentExpired))
+    );
+}
+
+// T-040: execution is rejected after expiry even when every required signer
+// signed before the deadline (threshold met but never executed).
+#[test]
+fn test_execute_multisig_after_expiry_rejected_when_threshold_met() {
+    let (env, client) = setup();
+    let (signer1, signer2) = setup_two_signer_multisig(&env, &client, "MS_EXP_EXEC");
+    let id = bytes(&env, "MS_EXP_EXEC");
+
+    client.sign_multisig_payment(&signer1, &id);
+    client.sign_multisig_payment(&signer2, &id);
+
+    env.ledger().set_timestamp(1_000 + 86_400 + 1);
+
+    assert_eq!(
+        client.try_execute_multisig_payment(&signer1, &id),
+        Err(Ok(PaymentError::PaymentExpired))
+    );
+    // Expired payments stay rejected on every later attempt.
+    assert_eq!(
+        client.try_execute_multisig_payment(&signer2, &id),
+        Err(Ok(PaymentError::PaymentExpired))
+    );
 }
 
 // ── Subscription tests ────────────────────────────────────────────────────────
@@ -1855,8 +2709,10 @@ fn test_cancel_subscription_wrong_payer_fails() {
     );
 }
 
+/// SC-037: Cancelling a subscription that has already been cancelled must be
+/// rejected with `SubscriptionNotActive` (idempotency guard).
 #[test]
-fn test_cancel_already_cancelled_fails() {
+fn test_cancel_already_cancelled_subscription_fails() {
     let (env, client) = setup();
     let admin = Address::generate(&env);
     let merchant = Address::generate(&env);
@@ -1866,7 +2722,10 @@ fn test_cancel_already_cancelled_fails() {
     client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
     let sub_id = bytes(&env, "SUB_001");
     client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+    // First cancellation succeeds.
     client.cancel_subscription(&payer, &sub_id);
+    assert_eq!(client.get_subscription(&sub_id).status, crate::types::SubscriptionStatus::Cancelled);
+    // Second cancellation must fail with SubscriptionNotActive.
     assert_eq!(
         client.try_cancel_subscription(&payer, &sub_id),
         Err(Ok(PaymentError::SubscriptionNotActive))
@@ -2028,6 +2887,136 @@ fn test_process_subscription_payment_after_interval() {
     assert_eq!(page.records.get(0).unwrap().token, token2);
 }
 
+/// MISC-003: filtering by a single token must return only payments in that token.
+#[test]
+fn test_payer_history_filter_single_token() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token_a = create_token(&env, &admin);
+    let token_b = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token_a, &payer, 5000);
+    mint(&env, &token_b, &payer, 5000);
+
+    let order_a = PaymentOrder {
+        order_id: bytes(&env, "TOK_A"),
+        merchant_address: merchant.clone(),
+        payer: payer.clone(),
+        token: token_a.clone(),
+        amount: 100,
+        description: str(&env, "token a"),
+        expires_at: 0,
+    };
+    let (_pk, sig) = sign_order(&env, &order_a);
+    client.process_payment_with_signature(&payer, &order_a, &sig, &zero_key(&env));
+
+    let order_b = PaymentOrder {
+        order_id: bytes(&env, "TOK_B"),
+        merchant_address: merchant.clone(),
+        payer: payer.clone(),
+        token: token_b.clone(),
+        amount: 200,
+        description: str(&env, "token b"),
+        expires_at: 0,
+    };
+    let (_pk2, sig2) = sign_order(&env, &order_b);
+    client.process_payment_with_signature(&payer, &order_b, &sig2, &zero_key(&env));
+
+    let filter = PaymentFilter {
+        date_start: None,
+        date_end: None,
+        amount_min: None,
+        amount_max: None,
+        tokens: Some(Vec::from_array(&env, [token_a.clone()])),
+        status: StatusFilter::Any,
+    };
+    let page = client.get_payer_payment_history(
+        &payer,
+        &None,
+        &10,
+        &Some(filter),
+        &SortField::Date,
+        &SortOrder::Ascending,
+    );
+    assert_eq!(page.total, 1);
+    assert_eq!(page.records.get(0).unwrap().token, token_a);
+    assert_eq!(page.records.get(0).unwrap().order_id, bytes(&env, "TOK_A"));
+}
+
+/// MISC-003: filtering by multiple tokens must return payments in any of them.
+#[test]
+fn test_payer_history_filter_multiple_tokens() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token_a = create_token(&env, &admin);
+    let token_b = create_token(&env, &admin);
+    let token_c = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token_a, &payer, 5000);
+    mint(&env, &token_b, &payer, 5000);
+    mint(&env, &token_c, &payer, 5000);
+
+    for (id, token, amount) in [
+        ("MULTI_A", token_a.clone(), 100i128),
+        ("MULTI_B", token_b.clone(), 200),
+        ("MULTI_C", token_c.clone(), 300),
+    ] {
+        let order = PaymentOrder {
+            order_id: bytes(&env, id),
+            merchant_address: merchant.clone(),
+            payer: payer.clone(),
+            token: token.clone(),
+            amount,
+            description: str(&env, "multi"),
+            expires_at: 0,
+        };
+        let (_pk, sig) = sign_order(&env, &order);
+        client.process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+    }
+
+    let filter = PaymentFilter {
+        date_start: None,
+        date_end: None,
+        amount_min: None,
+        amount_max: None,
+        tokens: Some(Vec::from_array(&env, [token_a.clone(), token_b.clone()])),
+        status: StatusFilter::Any,
+    };
+    let page = client.get_payer_payment_history(
+        &payer,
+        &None,
+        &10,
+        &Some(filter),
+        &SortField::Date,
+        &SortOrder::Ascending,
+    );
+    assert_eq!(page.total, 2);
+    assert_eq!(page.records.get(0).unwrap().token, token_a);
+    assert_eq!(page.records.get(1).unwrap().token, token_b);
+}
+
 #[test]
 fn test_payer_history_filter_by_status() {
     let (env, client) = setup();
@@ -2122,6 +3111,41 @@ fn test_process_subscription_payment_before_interval_fails() {
         client.try_process_subscription_payment(&payer, &sub_id),
         Err(Ok(PaymentError::SubscriptionIntervalNotElapsed))
     );
+}
+
+/// SC-036: Calling `process_subscription_payment` twice within the same
+/// interval must be rejected on the second call with
+/// `SubscriptionIntervalNotElapsed`, and the rejected call must not update
+/// `last_charged_at`.
+#[test]
+fn test_subscription_double_charge_rejected() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    let sub_id = bytes(&env, "SUB_DOUBLE");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // First charge succeeds.
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+    client.process_subscription_payment(&payer, &sub_id);
+
+    let charged_at = client.get_subscription(&sub_id).last_charged_at;
+    assert_eq!(charged_at, 1000);
+
+    // Second charge within the same interval (same ledger timestamp) is rejected.
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::SubscriptionIntervalNotElapsed))
+    );
+
+    // The rejected call must not have updated last_charged_at.
+    assert_eq!(client.get_subscription(&sub_id).last_charged_at, charged_at);
 }
 
 #[test]
@@ -2288,6 +3312,167 @@ fn test_max_pending_refunds_per_order() {
 }
 
 
+// ── Feature flag tests ────────────────────────────────────────────────────────
+
+/// Flags default to disabled when never set by the admin.
+#[test]
+fn test_feature_flags_default_to_disabled() {
+    let (env, client) = setup();
+    assert!(!client.is_feature_enabled(&str(&env, "subscriptions_enabled")));
+    assert!(!client.is_feature_enabled(&str(&env, "token_allowlist_enforced")));
+    // Unknown flags also default to disabled.
+    assert!(!client.is_feature_enabled(&str(&env, "some_unknown_flag")));
+}
+
+#[test]
+fn test_set_and_get_feature_flag() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "subscriptions_enabled"), &true);
+    assert!(client.is_feature_enabled(&str(&env, "subscriptions_enabled")));
+
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "subscriptions_enabled"), &false);
+    assert!(!client.is_feature_enabled(&str(&env, "subscriptions_enabled")));
+}
+
+#[test]
+fn test_set_feature_flag_non_admin_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+
+    assert_eq!(
+        client.try_set_feature_flag(&admins(&env, &non_admin), &str(&env, "subscriptions_enabled"), &true),
+        Err(Ok(PaymentError::Unauthorized))
+    );
+    assert!(!client.is_feature_enabled(&str(&env, "subscriptions_enabled")));
+}
+
+#[test]
+fn test_subscriptions_disabled_blocks_create_subscription() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+
+    // Flag unset → subscriptions disabled by default.
+    assert_eq!(
+        client.try_create_subscription(&payer, &merchant, &bytes(&env, "SUB_001"), &make_plan(&env, &token)),
+        Err(Ok(PaymentError::FeatureFlagDisabled))
+    );
+}
+
+#[test]
+fn test_subscriptions_enabled_allows_create_subscription() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "subscriptions_enabled"), &true);
+
+    let sub_id = bytes(&env, "SUB_001");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+    assert_eq!(client.get_subscription(&sub_id).payer, payer);
+}
+
+#[test]
+fn test_subscriptions_disabled_blocks_process_subscription_payment() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "subscriptions_enabled"), &true);
+    mint(&env, &token, &payer, 5000);
+    let sub_id = bytes(&env, "SUB_001");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // Disable the flag after creation — processing must be blocked.
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "subscriptions_enabled"), &false);
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::FeatureFlagDisabled))
+    );
+}
+
+#[test]
+fn test_token_allowlist_not_enforced_allows_any_token() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    // Flag unset → allowlist not enforced; an unlisted token is accepted.
+    assert!(!client.is_feature_enabled(&str(&env, "token_allowlist_enforced")));
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    client.process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+    assert_eq!(
+        client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001")).status,
+        PaymentStatus::Completed
+    );
+}
+
+#[test]
+fn test_token_allowlist_enforced_blocks_unlisted_token() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "token_allowlist_enforced"), &true);
+    assert!(client.is_feature_enabled(&str(&env, "token_allowlist_enforced")));
+
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    assert_eq!(
+        client.try_process_payment_with_signature(&payer, &order, &sig, &zero_key(&env)),
+        Err(Ok(PaymentError::TokenNotAllowed))
+    );
+}
+
+#[test]
+fn test_token_allowlist_enforced_allows_allowlisted_token() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    client.set_feature_flag(&admins(&env, &admin), &str(&env, "token_allowlist_enforced"), &true);
+    client.add_allowed_token(&admins(&env, &admin), &token);
+
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    client.process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+    assert_eq!(
+        client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001")).status,
+        PaymentStatus::Completed
+    );
+}
+
 // ── Merchant stats tests ──────────────────────────────────────────────────────
 
 #[test]
@@ -2322,8 +3507,8 @@ fn test_get_merchant_stats_unfiltered() {
     let (_pk1, sig1) = sign_order(&env, &order1);
     client.process_payment_with_signature(&payer, &order1, &sig1, &BytesN::from_array(&env, &[0u8; 32]));
 
-    // Query unfiltered stats
-    let stats = client.get_merchant_stats(&merchant, &None, &None);
+    // Query unfiltered stats (merchant queries their own stats)
+    let stats = client.get_merchant_payment_stats(&merchant, &merchant, &None, &None);
     assert_eq!(stats.merchant_address, merchant);
     assert_eq!(stats.total_payments, 1);
     assert_eq!(stats.total_volume, 1000);
@@ -2370,8 +3555,8 @@ fn test_get_merchant_stats_with_refunds() {
     env.ledger().with_mut(|l| l.timestamp = 3000);
     client.execute_refund(&merchant, &bytes(&env, "R1"));
 
-    // Query stats
-    let stats = client.get_merchant_stats(&merchant, &None, &None);
+    // Query stats (merchant queries their own stats)
+    let stats = client.get_merchant_payment_stats(&merchant, &merchant, &None, &None);
     assert_eq!(stats.total_payments, 1);
     assert_eq!(stats.total_volume, 1000);
     assert_eq!(stats.total_refunds, 1);
@@ -2555,6 +3740,58 @@ fn test_get_merchant_stats_multiple_merchants() {
     let stats2 = client.get_merchant_stats(&merchant2, &None, &None);
     assert_eq!(stats2.total_payments, 1);
     assert_eq!(stats2.total_volume, 2000);
+}
+
+// ── SC-047: description length limit tests ────────────────────────────────────
+
+/// SC-047: A description of exactly MAX_DESCRIPTION_LEN (256) bytes must be
+/// accepted; a 257-byte description must be rejected with InvalidInput.
+#[test]
+fn test_description_length_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(PaymentContract, ());
+    let client = PaymentContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    let seed = [11u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pub_key_bytes = signing_key.verifying_key().to_bytes();
+    let merchant_pub_key = BytesN::from_array(&env, &pub_key_bytes);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "DescStore"),
+        &str(&env, "desc"),
+        &str(&env, "desc@store.com"),
+        &MerchantCategory::Retail,
+        &Some(merchant_pub_key.clone()),
+    );
+    mint(&env, &token, &payer, 10_000);
+
+    // Exactly 256 bytes — must be accepted.
+    let mut ok_order = make_order(&env, &merchant, &payer, &token);
+    ok_order.order_id = bytes(&env, "DESC_OK");
+    ok_order.description = str(&env, &"d".repeat(256));
+    let (_, ok_sig) = sign_order_xdr(&env, &ok_order, &seed);
+    client.process_payment_with_signature(&payer, &ok_order, &ok_sig, &merchant_pub_key);
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "DESC_OK"));
+    assert_eq!(record.amount, 1000);
+
+    // 257 bytes — must be rejected with InvalidInput.
+    let mut bad_order = make_order(&env, &merchant, &payer, &token);
+    bad_order.order_id = bytes(&env, "DESC_BAD");
+    bad_order.description = str(&env, &"d".repeat(257));
+    let (_, bad_sig) = sign_order_xdr(&env, &bad_order, &seed);
+    assert_eq!(
+        client.try_process_payment_with_signature(&payer, &bad_order, &bad_sig, &merchant_pub_key),
+        Err(Ok(PaymentError::InvalidInput))
+    );
 }
 
 // ── T-010: Zero and negative amount tests for process_payment_with_signature ──
@@ -3012,5 +4249,203 @@ fn test_t001_signature_for_wrong_order_rejected() {
     assert!(
         result.is_err(),
         "Expected signature verification to fail when order_id differs, got Ok"
+    );
+}
+
+// ── T-032: token allowlist disabled-mode tests (SEC-009) ──────────────────────
+
+/// When the token allowlist is disabled (the default), any token address
+/// must be accepted for payment, including one that was never added to the
+/// allowlist via `add_allowed_token`.
+#[test]
+fn test_payment_non_allowlisted_token_accepted_when_allowlist_disabled() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 5000);
+
+    // Allowlist is disabled by default and `token` was never explicitly
+    // added via `add_allowed_token`.
+    assert_eq!(client.is_token_allowed(&token), false);
+
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    let result = client.try_process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+
+    assert!(
+        result.is_ok(),
+        "expected payment with non-allowlisted token to succeed when allowlist is disabled, got {:?}",
+        result
+    );
+    assert_ne!(result, Err(Ok(PaymentError::TokenNotAllowed)));
+}
+
+/// Explicitly flipping the allowlist mode to disabled after enabling it
+/// still allows a non-allowlisted token.
+#[test]
+fn test_payment_non_allowlisted_token_accepted_after_allowlist_explicitly_disabled() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 5000);
+
+    // Enable then explicitly disable the allowlist; `token` is never added.
+    client.set_token_allowlist_mode(&admins(&env, &admin), &true);
+    client.set_token_allowlist_mode(&admins(&env, &admin), &false);
+
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    let result = client.try_process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+
+    assert!(
+        result.is_ok(),
+        "expected payment to succeed once allowlist mode is disabled, got {:?}",
+        result
+    );
+    assert_ne!(result, Err(Ok(PaymentError::TokenNotAllowed)));
+}
+
+// ── #378: per-payer daily spend limit tests ───────────────────────────────────
+
+#[test]
+fn test_payer_spend_limit_enforced() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 10_000);
+
+    // Daily limit of 1500: a 1000 payment succeeds, a second 1000 payment exceeds it.
+    client.set_payer_spend_limit(&admins(&env, &admin), &payer, &token, &1500);
+
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+    let order1 = make_order(&env, &merchant, &payer, &token);
+    let (_pk1, sig1) = sign_order(&env, &order1);
+    client.process_payment_with_signature(&payer, &order1, &sig1, &zero_key(&env));
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+
+    let mut order2 = make_order(&env, &merchant, &payer, &token);
+    order2.order_id = bytes(&env, "ORDER_002");
+    let (_pk2, sig2) = sign_order(&env, &order2);
+    assert_eq!(
+        client.try_process_payment_with_signature(&payer, &order2, &sig2, &zero_key(&env)),
+        Err(Ok(PaymentError::SpendLimitExceeded))
+    );
+    // Rejected payment must not increase cumulative spend.
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+}
+
+#[test]
+fn test_payer_spend_limit_resets_at_midnight() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 10_000);
+
+    client.set_payer_spend_limit(&admins(&env, &admin), &payer, &token, &1000);
+
+    // Day 1: spend the full daily limit.
+    env.ledger().with_mut(|l| l.timestamp = 86_000);
+    let order1 = make_order(&env, &merchant, &payer, &token);
+    let (_pk1, sig1) = sign_order(&env, &order1);
+    client.process_payment_with_signature(&payer, &order1, &sig1, &zero_key(&env));
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+
+    // Same day: further payment is rejected.
+    let mut order2 = make_order(&env, &merchant, &payer, &token);
+    order2.order_id = bytes(&env, "ORDER_002");
+    let (_pk2, sig2) = sign_order(&env, &order2);
+    assert_eq!(
+        client.try_process_payment_with_signature(&payer, &order2, &sig2, &zero_key(&env)),
+        Err(Ok(PaymentError::SpendLimitExceeded))
+    );
+
+    // Next day (past midnight): counter resets and payment succeeds again.
+    env.ledger().with_mut(|l| l.timestamp = 86_400 + 100);
+    assert_eq!(client.get_payer_spend(&payer, &token), 0);
+    let mut order3 = make_order(&env, &merchant, &payer, &token);
+    order3.order_id = bytes(&env, "ORDER_003");
+    let (_pk3, sig3) = sign_order(&env, &order3);
+    client.process_payment_with_signature(&payer, &order3, &sig3, &zero_key(&env));
+    assert_eq!(client.get_payer_spend(&payer, &token), 1000);
+}
+
+// ── #384: deactivated merchant re-registration ────────────────────────────────
+
+/// A deactivated merchant address remains in storage, so re-registering the
+/// same address must be rejected with `MerchantAlreadyRegistered`.
+#[test]
+fn test_register_deactivated_merchant_address() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    client.deactivate_merchant(&merchant, &merchant, &None);
+    assert!(!client.get_merchant(&merchant).active);
+
+    assert_eq!(
+        client.try_register_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None,
+        ),
+        Err(Ok(PaymentError::MerchantAlreadyRegistered))
     );
 }

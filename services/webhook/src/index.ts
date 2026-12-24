@@ -1,4 +1,6 @@
+// SPDX-License-Identifier: MIT
 import express from "express";
+import cors from "cors";
 import { createRouter } from "./api";
 import { startListener } from "./listener";
 import { initStore } from "./store";
@@ -8,6 +10,8 @@ const RPC_URL = process.env.RPC_URL ?? "https://soroban-testnet.stellar.org";
 const CONTRACT_ID = process.env.CONTRACT_ID ?? "";
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? 5_000);
 const DATABASE_URL = process.env.DATABASE_URL ?? "";
+
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 if (!CONTRACT_ID) {
   console.error("CONTRACT_ID environment variable is required");

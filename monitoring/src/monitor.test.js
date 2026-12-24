@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * monitor.test.js — Unit tests for the Pulsar contract monitor.
  *
@@ -10,8 +11,9 @@
 
 "use strict";
 
-const { describe, it, beforeEach } = require("node:test");
+const { describe, it, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
+const Module = require("node:module");
 
 // ── Metrics ────────────────────────────────────────────────────────────────
 
@@ -169,5 +171,251 @@ describe("Config", () => {
     const cfg = require("./config");
     assert.equal(typeof cfg.largePaymentThreshold, "bigint");
     assert.ok(cfg.largePaymentThreshold > 0n);
+  });
+
+  it("warns at startup when HORIZON_URL does not use https:", () => {
+    const savedUrl = process.env.HORIZON_URL;
+    const savedWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.join(" "));
+
+    try {
+      process.env.HORIZON_URL = "http://horizon.example.com";
+      // Fresh require cache so config.js re-evaluates with the new env.
+      const configPath = require.resolve("./config");
+      delete require.cache[configPath];
+      const cfg = require("./config");
+
+      assert.equal(cfg.horizonUrl, "http://horizon.example.com");
+      assert.ok(
+        warnings.some((w) => /https/i.test(w)),
+        `Expected an HTTPS warning, got: ${JSON.stringify(warnings)}`
+      );
+    } finally {
+      console.warn = savedWarn;
+      if (savedUrl === undefined) delete process.env.HORIZON_URL;
+      else process.env.HORIZON_URL = savedUrl;
+      // Reset cache so later tests see the original environment.
+      delete require.cache[require.resolve("./config")];
+    }
+  });
+
+  it("reads HORIZON_CA_CERT into config.horizonCaCert when set", () => {
+    const savedCa = process.env.HORIZON_CA_CERT;
+    const caPem = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----";
+
+    try {
+      process.env.HORIZON_CA_CERT = caPem;
+      const configPath = require.resolve("./config");
+      delete require.cache[configPath];
+      const cfg = require("./config");
+
+      assert.equal(cfg.horizonCaCert, caPem);
+    } finally {
+      if (savedCa === undefined) delete process.env.HORIZON_CA_CERT;
+      else process.env.HORIZON_CA_CERT = savedCa;
+      delete require.cache[require.resolve("./config")];
+    }
+  });
+});
+
+// ── Alert webhook retry logic ──────────────────────────────────────────────
+
+/**
+ * Loads a fresh copy of alerts.js with `node-fetch` stubbed out and the
+ * retry delay shortened so tests don't wait 5 real seconds per retry.
+ *
+ * @param {Function} fetchImpl  Stub for the fetch call.
+ * @returns {{ mod: object, logs: { info: string[], error: string[] } }}
+ */
+function loadAlertsWithStub(fetchImpl) {
+  const alertsPath = require.resolve("./alerts");
+  const fetchPath = require.resolve("node-fetch");
+
+  const logs = { info: [], error: [] };
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (...args) => logs.info.push(args.join(" "));
+  console.error = (...args) => logs.error.push(args.join(" "));
+
+  const originalLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "node-fetch") return fetchImpl;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  delete require.cache[alertsPath];
+  delete require.cache[fetchPath];
+
+  let mod;
+  try {
+    mod = require("./alerts");
+  } finally {
+    Module._load = originalLoad;
+    console.log = originalLog;
+    console.error = originalError;
+  }
+
+  return { mod, logs };
+}
+
+describe("Alert webhook retry", () => {
+  let savedWebhookUrl;
+  let savedRetryDelay;
+
+  beforeEach(() => {
+    savedWebhookUrl = process.env.ALERT_WEBHOOK_URL;
+    savedRetryDelay = process.env.ALERT_WEBHOOK_RETRY_DELAY_MS;
+    process.env.ALERT_WEBHOOK_URL = "https://example.test/webhook";
+    // Shorten the retry delay so tests run fast.
+    process.env.ALERT_WEBHOOK_RETRY_DELAY_MS = "1";
+  });
+
+  afterEach(() => {
+    if (savedWebhookUrl === undefined) delete process.env.ALERT_WEBHOOK_URL;
+    else process.env.ALERT_WEBHOOK_URL = savedWebhookUrl;
+
+    if (savedRetryDelay === undefined)
+      delete process.env.ALERT_WEBHOOK_RETRY_DELAY_MS;
+    else process.env.ALERT_WEBHOOK_RETRY_DELAY_MS = savedRetryDelay;
+
+    delete require.cache[require.resolve("./alerts")];
+  });
+
+  it("retries failed POSTs and succeeds on a later attempt", async () => {
+    let attempts = 0;
+    const fetchStub = async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw new Error("webhook unavailable");
+      }
+      return { ok: true, status: 200 };
+    };
+
+    const { mod, logs } = loadAlertsWithStub(fetchStub);
+    await mod.sendAlert({ type: "test", message: "hello" });
+
+    assert.equal(attempts, 3, "should attempt until success (3 attempts)");
+    assert.ok(
+      logs.info.some((line) => /retry/i.test(line)),
+      "each retry attempt should be logged"
+    );
+    assert.equal(
+      logs.error.length,
+      0,
+      "no final error should be logged when a retry succeeds"
+    );
+  });
+
+  it("logs a final error when all retry attempts fail", async () => {
+    let attempts = 0;
+    const fetchStub = async () => {
+      attempts += 1;
+      throw new Error("webhook unavailable");
+    };
+
+    const { mod, logs } = loadAlertsWithStub(fetchStub);
+    await mod.sendAlert({ type: "test", message: "hello" });
+
+    // 1 initial attempt + up to 3 retries.
+    assert.equal(attempts, 4, "should make the initial attempt plus 3 retries");
+    assert.ok(
+      logs.info.some((line) => /retry/i.test(line)),
+      "each retry attempt should be logged"
+    );
+    assert.ok(
+      logs.error.some((line) => /fail|error|exhaust/i.test(line)),
+      "a final error should be logged when all retries fail"
+    );
+  });
+
+  it("does not attempt a POST when no webhook URL is configured", async () => {
+    delete process.env.ALERT_WEBHOOK_URL;
+    let attempts = 0;
+    const fetchStub = async () => {
+      attempts += 1;
+      return { ok: true, status: 200 };
+    };
+
+    const { mod } = loadAlertsWithStub(fetchStub);
+    await mod.sendAlert({ type: "test", message: "hello" });
+
+    assert.equal(attempts, 0, "no POST should be made without a webhook URL");
+  });
+});
+
+// ── Webhook URL redaction ──────────────────────────────────────────────────
+
+describe("redactWebhookUrl", () => {
+  const { redactWebhookUrl } = require("./monitor");
+
+  it("keeps only scheme and host for a full webhook URL with token/path", () => {
+    const url = "https://hooks.slack.com/services/T000/B000/SUPERSECRETTOKEN";
+    const redacted = redactWebhookUrl(url);
+
+    assert.equal(redacted, "https://hooks.slack.com");
+    assert.ok(!redacted.includes("SUPERSECRETTOKEN"));
+    assert.ok(!redacted.includes("/services/"));
+  });
+
+  it("strips query string credentials", () => {
+    const url = "https://events.pagerduty.com/v2/enqueue?routing_key=abc123&token=xyz";
+    const redacted = redactWebhookUrl(url);
+
+    assert.equal(redacted, "https://events.pagerduty.com");
+    assert.ok(!redacted.includes("routing_key"));
+    assert.ok(!redacted.includes("abc123"));
+    assert.ok(!redacted.includes("xyz"));
+  });
+
+  it("returns an empty string for an empty input", () => {
+    assert.equal(redactWebhookUrl(""), "");
+  });
+
+  it("falls back to [redacted] for malformed input", () => {
+    assert.equal(redactWebhookUrl("not a url"), "[redacted]");
+    assert.equal(redactWebhookUrl("://missing-scheme"), "[redacted]");
+  });
+});
+
+describe("monitor startup log", () => {
+  it("does not log the raw alertWebhookUrl", () => {
+    const secretToken = "SUPERSECRETTOKEN";
+    const webhookUrl = `https://hooks.slack.com/services/T000/B000/${secretToken}`;
+
+    const savedWebhook = process.env.ALERT_WEBHOOK_URL;
+    const savedLog = console.log;
+    const logs = [];
+    console.log = (...args) => logs.push(args.join(" "));
+
+    try {
+      process.env.ALERT_WEBHOOK_URL = webhookUrl;
+      const configPath = require.resolve("./config");
+      const monitorPath = require.resolve("./monitor");
+      delete require.cache[configPath];
+      delete require.cache[monitorPath];
+
+      require("./monitor");
+
+      const allLogs = logs.join("\n");
+      assert.ok(
+        !allLogs.includes(secretToken),
+        `Startup log must not contain the raw webhook token, got: ${allLogs}`
+      );
+      assert.ok(
+        !allLogs.includes("/services/"),
+        `Startup log must not contain the webhook path, got: ${allLogs}`
+      );
+      assert.ok(
+        allLogs.includes("https://hooks.slack.com"),
+        `Startup log should include the redacted webhook host, got: ${allLogs}`
+      );
+    } finally {
+      console.log = savedLog;
+      if (savedWebhook === undefined) delete process.env.ALERT_WEBHOOK_URL;
+      else process.env.ALERT_WEBHOOK_URL = savedWebhook;
+      delete require.cache[require.resolve("./config")];
+      delete require.cache[require.resolve("./monitor")];
+    }
   });
 });

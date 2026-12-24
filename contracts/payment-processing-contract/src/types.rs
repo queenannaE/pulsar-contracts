@@ -69,6 +69,9 @@ pub struct PaymentOrder {
     pub payer: Address,
     pub token: Address,
     pub amount: i128,
+    /// Human-readable description of the order. Capped at
+    /// `helper::MAX_DESCRIPTION_LEN` (256 bytes); longer values are rejected
+    /// with `PaymentError::InvalidInput`.
     pub description: String,
     /// Unix timestamp (seconds) when the order expires. A value of `0`
     /// is treated as "never expires" (an order that does not expire).
@@ -94,6 +97,9 @@ pub struct PaymentRecord {
     pub pending_refund_amount: i128,
     pub status: PaymentStatus,
     pub paid_at: u64,
+    /// Description carried over from the originating [`PaymentOrder`].
+    /// Capped at `helper::MAX_DESCRIPTION_LEN` (256 bytes), matching the
+    /// limit enforced on orders.
     pub description: String,
     /// Metadata carried over from the originating [`PaymentOrder`], if any.
     pub metadata: Option<Map<String, String>>,
@@ -143,6 +149,30 @@ pub struct RefundRecord {
     pub initiated_at: u64,
     /// Set when the payer disputes a merchant rejection. Empty string if not disputed.
     pub dispute_reason: String,
+}
+
+/// A single page of refunds returned by `get_refund_page` (SC-052).
+///
+/// Replaces the unbounded `get_all_refunds` query, which loaded the entire
+/// refund index into memory in one call. Callers should iterate pages using
+/// `next_cursor` until it is `None`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundPage {
+    pub records: Vec<RefundRecord>,
+    /// Opaque pagination cursor pointing to the last record on the page.
+    ///
+    /// Current format: raw `refund_id` bytes of the last record. Callers that
+    /// transport the cursor over textual channels (CLI, HTTP) should encode
+    /// it (for example as base64). The contract treats the cursor as an opaque
+    /// `Bytes` value and will start the next page after the matching
+    /// `refund_id`.
+    ///
+    /// NOTE: changing this format is a breaking change. Any future change
+    /// should use a versioned encoding and include a migration note in an ADR.
+    pub next_cursor: Option<Bytes>,
+    /// Total number of refunds matching the query, across all pages.
+    pub total: u32,
 }
 
 // ── Multisig ──────────────────────────────────────────────────────────────────
@@ -326,7 +356,17 @@ pub enum DataKey {
     CleanupPeriod,
     DefaultMultisigExpiry,
     GlobalStats,
+    /// Deprecated (SC-052): flat list of all refund IDs. Superseded by the
+    /// paginated refund index below; retained only for migration/cleanup.
     AllRefunds,
+    /// Flat refund index list (paginated via `get_refund_page`, SC-052).
+    GlobalRefundIndex,
+    /// Refund window in seconds, stored in instance storage (SC-055).
+    /// Defaults to the legacy `REFUND_WINDOW` constant on first access.
+    RefundWindow,
+    /// Refund grace buffer in seconds, stored in instance storage (SC-055).
+    /// Defaults to the legacy `REFUND_GRACE_BUFFER` constant on first access.
+    RefundGraceBuffer,
     WhitelistEnabled,
     Whitelist(Address),
     OrderRefundCount(Bytes),
@@ -340,4 +380,19 @@ pub enum DataKey {
     /// Emergency stop flag (SEC-010). When `true`, all state-mutating functions
     /// return `ContractPaused`. Read-only functions are unaffected.
     Paused,
+    /// Namespaced feature flag (MISC-034). Maps a flag name (e.g.
+    /// `"subscriptions_enabled"`) to a `bool` value in persistent storage.
+    /// Flags are toggled by an admin via `set_feature_flag` without a
+    /// contract upgrade; see `docs/FEATURE_FLAGS.md` for the flag API and
+    /// the list of currently recognised flags.
+    FeatureFlag(String),
+    /// Optional per-payer daily spend limit for a given token (MISC-047).
+    /// Keyed by `(payer, token)`; value is the maximum cumulative amount the
+    /// payer may spend per ledger day (UTC, derived from ledger timestamp).
+    PayerSpendLimit(Address, Address),
+    /// Cumulative spend for a payer/token on a specific ledger day
+    /// (MISC-047). Keyed by `(payer, token, day)` where `day` is
+    /// `ledger_timestamp / 86_400`. Because the day is part of the key, the
+    /// counter naturally resets at midnight without explicit cleanup.
+    PayerDailySpend(Address, Address, u64),
 }

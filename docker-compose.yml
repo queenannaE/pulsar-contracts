@@ -5,12 +5,19 @@ services:
   stellar-local:
     image: stellar/quickstart:latest
     container_name: pulsar-stellar-local
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
     ports:
       - "8000:8000"   # Horizon API
       - "11625:11625" # Stellar Core peer port
     environment:
       - NETWORK=local
     command: --local --enable-soroban-rpc
+    networks:
+      - data-net
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8000"]
       interval: 10s
@@ -29,6 +36,8 @@ services:
       - POSTGRES_DB=${POSTGRES_DB:-pulsar}
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    networks:
+      - data-net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -48,19 +57,23 @@ services:
       - INDEXER_HEALTH_PORT=8081
     ports:
       - "8081:8081"
+    networks:
+      - data-net
     depends_on:
       postgres:
         condition: service_healthy
       stellar-local:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:8081/health || exit 1"]
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:${INDEXER_HEALTH_PORT:-8081}/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 15s
 
   # API service: serves indexed data to clients
+  # Attached to both networks deliberately: it reads from postgres (data-net)
+  # and serves clients on web-net.
   api:
     build:
       context: .
@@ -71,6 +84,9 @@ services:
       - API_PORT=8080
     ports:
       - "8080:8080"
+    networks:
+      - data-net
+      - web-net
     depends_on:
       postgres:
         condition: service_healthy
@@ -82,6 +98,8 @@ services:
       start_period: 15s
 
   # Webhook service: delivers event notifications to subscribers
+  # Attached to both networks deliberately: it reads from postgres (data-net)
+  # and delivers notifications on web-net.
   webhook:
     build:
       context: .
@@ -92,6 +110,9 @@ services:
       - WEBHOOK_HEALTH_PORT=8082
     ports:
       - "8082:8082"
+    networks:
+      - data-net
+      - web-net
     depends_on:
       postgres:
         condition: service_healthy
@@ -108,6 +129,11 @@ services:
       context: .
       dockerfile: Dockerfile.dev
     container_name: pulsar-dev
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
     volumes:
       - .:/workspace
       - cargo-cache:/usr/local/cargo/registry
@@ -115,11 +141,44 @@ services:
       - STELLAR_NETWORK_PASSPHRASE=Standalone Network ; February 2017
       - STELLAR_RPC_URL=http://stellar-local:8000/soroban/rpc
       - STELLAR_HORIZON_URL=http://stellar-local:8000
+    networks:
+      - data-net
     depends_on:
       stellar-local:
         condition: service_healthy
     stdin_open: true
     tty: true
+
+  # Monitoring service for the Pulsar contract
+  monitoring:
+    build:
+      context: ./monitoring
+      dockerfile: Dockerfile
+    container_name: pulsar-monitoring
+    environment:
+      - CONTRACT_ID=${CONTRACT_ID:-}
+      - HORIZON_URL=${HORIZON_URL:-http://stellar-local:8000}
+      - POLL_INTERVAL_MS=${POLL_INTERVAL_MS:-5000}
+      - PING_INTERVAL_MS=${PING_INTERVAL_MS:-60000}
+      - REFUND_RATE_THRESHOLD=${REFUND_RATE_THRESHOLD:-0.1}
+      - REFUND_RATE_WINDOW_MS=${REFUND_RATE_WINDOW_MS:-300000}
+      - LARGE_PAYMENT_THRESHOLD=${LARGE_PAYMENT_THRESHOLD:-1000}
+      - ERROR_RATE_THRESHOLD=${ERROR_RATE_THRESHOLD:-0.05}
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+    networks:
+      - data-net
+    depends_on:
+      stellar-local:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  # Internal data plane: database, indexer, analytics/monitoring, Stellar node
+  data-net:
+    driver: bridge
+  # External-facing web plane: API, webhook, frontend
+  web-net:
+    driver: bridge
 
 volumes:
   cargo-cache:

@@ -10,6 +10,7 @@ This guide provides instructions for setting up a development environment and wo
 - [Testing](#testing)
 - [Local Network](#local-network)
 - [Docker Compose Health Checks](#docker-compose-health-checks)
+- [Docker Compose Network Topology](#docker-compose-network-topology)
 - [Environment Seeding](#environment-seeding)
 - [Debugging](#debugging)
 - [Common Tasks](#common-tasks)
@@ -49,10 +50,32 @@ bash scripts/seed.sh config/local.toml
 
 ### Prerequisites
 
-- **Rust** (stable) — https://www.rust-lang.org/tools/install
-- **Stellar CLI** — https://developers.stellar.org/docs/tools/stellar-cli
-- **Docker Desktop** — https://www.docker.com/products/docker-desktop
+The following CLI tools are required to build, test, and deploy the contract:
+
+| Tool | Minimum Version | Purpose | Install |
+| --- | --- | --- | --- |
+| `rustup` | 1.27.0 | Rust toolchain manager | https://www.rust-lang.org/tools/install |
+| `cargo` / `rustc` | 1.79.0 (MSRV) | Build and test the contract | https://www.rust-lang.org/tools/install |
+| `node` | 18.0.0 | Run helper scripts (e.g. load tests) | https://nodejs.org/ |
+| `npm` | 9.0.0 | Install Node.js dependencies | https://nodejs.org/ |
+| `stellar` (Stellar CLI) | 21.0.0 | Deploy and invoke contracts | https://developers.stellar.org/docs/tools/stellar-cli |
+
+Optional:
+
+- **Docker Desktop** — https://www.docker.com/products/docker-desktop (required only for the local Stellar network container)
 - **Git** — https://git-scm.com/
+
+> **Note:** `scripts/setup.sh` runs a `check_requirements` function before making any changes. If any required tool is missing or below its minimum version, the script prints the missing/outdated tools and exits non-zero without modifying the environment.
+
+Verify your installations with:
+
+```bash
+rustc --version
+cargo --version
+node --version
+npm --version
+stellar --version
+```
 
 ### Installation
 
@@ -131,6 +154,75 @@ cargo install cargo-tarpaulin
 
 # Generate coverage report
 cargo tarpaulin --out Html --output-dir coverage
+```
+
+### Load Testing (Concurrent Payments)
+
+The contract must behave correctly under concurrent payment submissions. A load
+test submits many payments in parallel and verifies that the global payment
+index and `GlobalStats.total_payments` stay consistent.
+
+#### Prerequisites
+
+- A deployed contract on **testnet** (see [Common Tasks](#deploy-contract))
+- A funded admin account secret on testnet
+- Node.js 18+ (for the `@stellar/stellar-sdk` script) or the Stellar CLI
+
+#### Required Environment Variables
+
+| Variable        | Description                                              |
+| --------------- | -------------------------------------------------------- |
+| `CONTRACT_ID`   | Deployed contract ID (`C...`)                            |
+| `ADMIN_SECRET`  | Secret key (`S...`) of the funded admin/payer account    |
+| `NETWORK`       | Network to target, e.g. `testnet`                        |
+| `CONCURRENCY`   | Number of concurrent payments to submit (default `100`)  |
+
+#### Run the Load Test
+
+```bash
+export CONTRACT_ID="<testnet_contract_id>"
+export ADMIN_SECRET="<funded_testnet_secret>"
+export NETWORK="testnet"
+export CONCURRENCY=100
+
+# Shell wrapper (invokes the Node script)
+bash scripts/load-test.sh
+
+# Or run the Node script directly
+node scripts/load-test.js
+```
+
+#### Interpreting Results
+
+- **Every transaction must either succeed or fail with an expected contract
+  error** (e.g. duplicate order ID, expired order, insufficient balance). A
+  panic, trap, or unexpected host error indicates a bug and the test fails.
+- The script prints a summary of successes, expected failures, and unexpected
+  failures. Any unexpected failure is reported with the transaction hash and
+  error for triage.
+
+#### Verifying `GlobalStats.total_payments`
+
+After the run, query the global stats and confirm `total_payments` equals the
+number of successful payments reported by the load test:
+
+```bash
+stellar contract invoke --id $CONTRACT_ID --source-account admin --network testnet \
+  -- get_global_payment_stats --admins '["<ADMIN_ADDRESS>"]' --date_start null --date_end null
+```
+
+The `total_payments` field must match the success count from the load test
+summary. A mismatch means the global index or stats increment is not
+concurrency-safe.
+
+#### Manual CI Step
+
+The load test is **not** run on every push (it targets testnet and consumes
+funds). It is exposed as a manual `workflow_dispatch` CI job. Trigger it from
+the GitHub Actions tab (**Run workflow**) or via the CLI:
+
+```bash
+gh workflow run load-test.yml -f concurrency=100
 ```
 
 ## Local Network
@@ -228,6 +320,76 @@ docker compose logs -f postgres indexer webhook
 ```
 
 A healthy stack shows `(healthy)` next to each service in `docker compose ps`. Services still starting show `(health: starting)`, and failing checks show `(unhealthy)`.
+
+## Docker Compose Network Topology
+
+The `docker-compose.yml` stack does **not** rely on the default bridge network. Instead, it defines two explicit, isolated networks so that a compromised service cannot reach unrelated services on arbitrary ports:
+
+| Network    | Purpose                                   | Attached services                          |
+| ---------- | ----------------------------------------- | ------------------------------------------ |
+| `data-net` | Data plane: database and data consumers  | `postgres`, `indexer`, `analytics`         |
+| `web-net`  | Web plane: public-facing HTTP services    | `api`, `webhook`, `frontend`               |
+
+```
+                    ┌──────────────────────────────┐
+                    │           data-net           │
+                    │                              │
+                    │  postgres ◄── indexer        │
+                    │      ▲                       │
+                    │      └──── analytics         │
+                    └──────────────┬───────────────┘
+                                   │
+                                   │  api (only service on both)
+                                   │
+                    ┌──────────────┴───────────────┐
+                    │            web-net           │
+                    │                              │
+                    │  api ◄── webhook             │
+                    │   ▲                          │
+                    │   └──── frontend             │
+                    └──────────────────────────────┘
+```
+
+### Least-Privilege Rationale
+
+Each service is attached only to the network(s) it actually needs:
+
+- **`postgres`** — `data-net` only. It must never be reachable from the public web tier.
+- **`indexer`** — `data-net` only. It reads/writes the database and has no reason to talk to `webhook` or `frontend`.
+- **`analytics`** — `data-net` only. It queries the database and does not serve HTTP traffic.
+- **`webhook`** — `web-net` only. It receives callbacks and must not be able to reach the database directly.
+- **`frontend`** — `web-net` only. It talks to `api` and nothing else.
+- **`api`** — attached to **both** `data-net` and `web-net`. This is intentional: `api` is the only service that bridges the web tier to the database, so it is the single controlled boundary between the two planes.
+
+Because Docker only allows containers to communicate when they share at least one network, the `indexer` cannot reach the `webhook` service (and vice versa), and neither `webhook` nor `frontend` can connect directly to `postgres`.
+
+### Verifying Network Isolation
+
+Confirm the network assignments:
+
+```bash
+# List the networks defined by the stack
+docker network ls | grep pulsar
+
+# Show which networks each container is attached to
+docker inspect --format '{{.Name}}: {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
+  $(docker compose ps -q)
+```
+
+Verify that cross-network connections are refused. From inside the `indexer` container, a request to the `webhook` service should fail to resolve/connect:
+
+```bash
+# Should fail: indexer (data-net) -> webhook (web-net)
+docker compose exec indexer sh -c 'nc -zv webhook 3002' || echo "Blocked as expected"
+
+# Should fail: webhook (web-net) -> postgres (data-net)
+docker compose exec webhook sh -c 'nc -zv postgres 5432' || echo "Blocked as expected"
+
+# Should succeed: api (both networks) -> postgres (data-net)
+docker compose exec api sh -c 'nc -zv postgres 5432'
+```
+
+If any of the "should fail" commands succeed, a service has been attached to a network it does not need — review its `networks:` block in `docker-compose.yml`.
 
 ## Environment Seeding
 
