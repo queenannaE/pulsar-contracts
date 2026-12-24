@@ -50,7 +50,7 @@ function AdminPanelContent({
   triggerCleanup,
 }: AdminPanelProps) {
   const auth = useAdminAuth(adminAddress);
-  const { log, record } = useAuditLog();
+  const { log, record, exportLogAsJson } = useAuditLog();
   const statsCall = useContractCall<GlobalStats>();
   const merchantsCall = useContractCall<Merchant[]>();
   const cleanupCall = useContractCall<null>();
@@ -373,6 +373,13 @@ function AdminPanelContent({
       {/* Audit log tab */}
       {tab === "log" && (
         <div className="space-y-2">
+          <button
+            onClick={exportLogAsJson}
+            disabled={log.length === 0}
+            className="rounded-lg border border-[var(--color-border)] hover:bg-[var(--color-surface)] disabled:opacity-50 text-[var(--color-text)] py-1.5 px-4 text-sm transition-colors"
+          >
+            Export log as JSON
+          </button>
           {log.length === 0 ? (
             <p className="text-sm text-[var(--color-text-muted)]">No actions recorded yet.</p>
           ) : (

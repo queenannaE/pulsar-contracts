@@ -465,7 +465,7 @@
         { "name": "date_end",    "type": "Option<u64>" },
         { "name": "amount_min",  "type": "Option<i128>" },
         { "name": "amount_max",  "type": "Option<i128>" },
-        { "name": "tokens",      "type": "Option<Vec<Address>>", "doc": "None or empty list matches all tokens." },
+        { "name": "tokens",      "type": "Option<Vec<Address>>", "doc": "None or empty list matches all tokens. At most 20 token addresses (MAX_FILTER_TOKENS) are allowed; exceeding the limit returns InvalidInput (code 50)." },
         { "name": "status",      "type": "StatusFilter" }
       ]
     },
