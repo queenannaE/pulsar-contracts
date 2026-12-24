@@ -14,7 +14,9 @@
 
 "use strict";
 
+const fs = require("fs");
 const http = require("http");
+const https = require("https");
 const { Horizon } = require("@stellar/stellar-sdk");
 const config = require("./config");
 const { Metrics } = require("./metrics");
@@ -133,6 +135,79 @@ const metrics = new Metrics();
 
 /** Horizon paging token for the last processed event. */
 let cursor = "now";
+
+// ── Admin address cache (SEC-028) ──────────────────────────────────────────
+
+/**
+ * Cached authoritative admin address for privileged monitoring operations.
+ * Seeded from configuration and kept in sync with the contract's
+ * `admin_transferred` event so that a rotated-out admin loses off-chain
+ * privileges as soon as the event is observed.
+ */
+let cachedAdmin = config.adminAddress ?? null;
+
+/**
+ * Return the currently cached admin address.
+ * @returns {string|null}
+ */
+function getCachedAdmin() {
+  return cachedAdmin;
+}
+
+/**
+ * Check whether `address` is the currently authoritative admin address.
+ * Any previously cached admin is rejected once an `admin_transferred` event
+ * has been processed.
+ *
+ * @param {string} address
+ * @returns {boolean}
+ */
+function isAuthoritativeAdmin(address) {
+  if (!cachedAdmin || !address) return false;
+  return String(address) === String(cachedAdmin);
+}
+
+/**
+ * Update the cached admin address after an `admin_transferred` event.
+ *
+ * @param {string} newAdmin
+ * @returns {{ previous: string|null, current: string }}
+ */
+function updateCachedAdmin(newAdmin) {
+  const previous = cachedAdmin;
+  cachedAdmin = newAdmin;
+  return { previous, current: cachedAdmin };
+}
+
+/**
+ * Extract the new admin address from an `admin_transferred` event value.
+ * Horizon returns SCVal as JSON; the address may be a bare string, an
+ * address-typed object, or an element of a tuple.
+ *
+ * @param {*} value
+ * @returns {string|null}
+ */
+function parseAdminAddress(value) {
+  if (typeof value === "string" && value.length > 0) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) {
+      const parsed = parseAdminAddress(v);
+      if (parsed) return parsed;
+    }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    if (typeof value.value === "string" && value.value.length > 0) {
+      return value.value;
+    }
+    if (typeof value.address === "string" && value.address.length > 0) {
+      return value.address;
+    }
+  }
+  return null;
+}
 
 // ── Event handlers ─────────────────────────────────────────────────────────
 

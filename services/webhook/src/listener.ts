@@ -15,8 +15,56 @@ const WATCHED_EVENTS = new Set([
   "multisig_initiated",
   "multisig_signed",
   "multisig_executed",
+  "admin_transferred",
   "merchant_tier_changed",
 ]);
+
+const ADMIN_TRANSFERRED_EVENT = "admin_transferred";
+
+/** Cached authoritative admin address, keyed by contract id. */
+const cachedAdmins = new Map<string, string>();
+
+/** Listeners notified whenever the cached admin for a contract changes. */
+type AdminChangeListener = (contractId: string, oldAdmin: string | null, newAdmin: string) => void;
+const adminChangeListeners = new Set<AdminChangeListener>();
+
+/**
+ * Returns the cached admin address for a contract, or null if unknown.
+ * The API layer should use this to reject requests from stale admin addresses.
+ */
+export function getCachedAdmin(contractId: string): string | null {
+  return cachedAdmins.get(contractId) ?? null;
+}
+
+/**
+ * Returns true if `address` is the currently cached admin for `contractId`.
+ */
+export function isCurrentAdmin(contractId: string, address: string): boolean {
+  const current = cachedAdmins.get(contractId);
+  return current !== null && current === address;
+}
+
+/**
+ * Register a callback invoked when the admin address changes (e.g. to
+ * invalidate admin-authenticated sessions tied to the old admin).
+ */
+export function onAdminChanged(listener: AdminChangeListener): () => void {
+  adminChangeListeners.add(listener);
+  return () => adminChangeListeners.delete(listener);
+}
+
+function setCachedAdmin(contractId: string, newAdmin: string): void {
+  const oldAdmin = cachedAdmins.get(contractId) ?? null;
+  if (oldAdmin === newAdmin) return;
+  cachedAdmins.set(contractId, newAdmin);
+  for (const listener of adminChangeListeners) {
+    try {
+      listener(contractId, oldAdmin, newAdmin);
+    } catch (err) {
+      console.error("[listener] admin change listener failed:", err);
+    }
+  }
+}
 
 const MAX_CONSECUTIVE_FAILURES = 3;
 
@@ -87,6 +135,20 @@ export async function startListener(
 
         if (!WATCHED_EVENTS.has(eventName)) continue;
 
+        if (eventName === ADMIN_TRANSFERRED_EVENT) {
+          const parsed = extractAdminTransfer(ev);
+          if (parsed) {
+            setCachedAdmin(contractId, parsed.newAdmin);
+            console.log(
+              `[listener] admin_transferred for ${contractId}: ${parsed.oldAdmin ?? "<unknown>"} -> ${parsed.newAdmin}`
+            );
+          } else {
+            console.error(
+              `[listener] admin_transferred event ${ev.id} for ${contractId} could not be parsed`
+            );
+          }
+        }
+
         const payload: WebhookPayload = {
           event: eventName,
           contractId,
@@ -141,4 +203,54 @@ function extractMerchant(ev: rpc.Api.EventResponse): string | null {
   } catch {
     return null;
   }
+}
+
+function scValToString(val: xdr.ScVal): string | null {
+  try {
+    const strVal = val.str();
+    return typeof strVal === "string" ? strVal : strVal.toString();
+  } catch {
+    try {
+      const addrVal = val.address();
+      return typeof addrVal === "string" ? addrVal : addrVal.toString();
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Parses an `admin_transferred` event. The contract emits the
+ * `(current_admin, new_admin)` pair either as topics[1..2] or as the
+ * event value (a two-element vector), depending on the contract version.
+ */
+function extractAdminTransfer(
+  ev: rpc.Api.EventResponse
+): { oldAdmin: string | null; newAdmin: string } | null {
+  // Preferred layout: topics[1] = current_admin, topics[2] = new_admin
+  if (ev.topic.length >= 3) {
+    const oldAdmin = scValToString(ev.topic[1]);
+    const newAdmin = scValToString(ev.topic[2]);
+    if (newAdmin) return { oldAdmin, newAdmin };
+  }
+
+  // Fallback layout: value is a vec of [current_admin, new_admin]
+  try {
+    const vec = ev.value.vec();
+    if (vec && vec.length >= 2) {
+      const oldAdmin = scValToString(vec[0]);
+      const newAdmin = scValToString(vec[1]);
+      if (newAdmin) return { oldAdmin, newAdmin };
+    }
+  } catch {
+    // fall through
+  }
+
+  // Last resort: topics[1] holds the new admin only
+  if (ev.topic.length >= 2) {
+    const newAdmin = scValToString(ev.topic[1]);
+    if (newAdmin) return { oldAdmin: null, newAdmin };
+  }
+
+  return null;
 }

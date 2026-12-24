@@ -248,3 +248,7 @@ Failed deliveries are retried with exponential backoff:
 | 5 | 8 s |
 
 After 5 failed attempts the delivery is dropped and the error is logged.
+
+### Request timeout
+
+Every outgoing webhook `POST` has a **10-second** socket timeout (`req.setTimeout(10_000, ...)`). If a target accepts the connection but does not respond within 10 seconds, the request is aborted and the delivery fails with a timeout error. The failure is handled like any other delivery error: it is retried with the exponential backoff schedule above, and once all 5 attempts are exhausted the delivery is dropped and moved to the dead-letter queue (DLQ).

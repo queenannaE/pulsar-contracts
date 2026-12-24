@@ -8,6 +8,7 @@ This guide provides instructions for setting up a development environment and wo
 - [Development Setup](#development-setup)
 - [Building](#building)
 - [Testing](#testing)
+- [Benchmarks](#benchmarks)
 - [Local Network](#local-network)
 - [Docker Compose Health Checks](#docker-compose-health-checks)
 - [Docker Compose Network Topology](#docker-compose-network-topology)
@@ -225,6 +226,42 @@ the GitHub Actions tab (**Run workflow**) or via the CLI:
 ```bash
 gh workflow run load-test.yml -f concurrency=100
 ```
+
+## Benchmarks
+
+Criterion.rs benchmarks measure the CPU and memory instruction cost of heavy
+contract storage operations so regressions are caught before they hit
+production. The benchmark suite covers:
+
+| Benchmark | Sizes |
+| --------- | ----- |
+| `get_merchant_payment_history` | 1 000 and 10 000 payment records for a single merchant |
+| `cleanup_expired_payments` | 100 and 1 000 expired payment records |
+
+### Run Benchmarks Locally
+
+```bash
+cd contracts/payment-processing-contract
+
+# Run the full benchmark suite
+cargo bench
+
+# Run a single benchmark group
+cargo bench --bench storage_benchmarks -- get_merchant_payment_history
+cargo bench --bench storage_benchmarks -- cleanup_expired_payments
+```
+
+Criterion writes its HTML reports to
+`contracts/payment-processing-contract/target/criterion/` (one subdirectory per
+benchmark and size, e.g. `get_merchant_payment_history/10000/report/index.html`).
+Open the `report/index.html` file in a browser to inspect the timing
+distribution and compare against previous runs.
+
+### CI Benchmark Job
+
+Benchmarks run in a weekly GitHub Actions workflow (`benchmarks.yml`). Results
+are uploaded as workflow artifacts, and the job fails if any benchmark regresses
+by more than 20% week-over-week compared to the previous run's baseline.
 
 ## Local Network
 

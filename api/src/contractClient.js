@@ -125,6 +125,150 @@ export function validateStellarAddress(address) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Admin address cache + admin_transferred event subscription (SEC-028)
+// ---------------------------------------------------------------------------
+
+let _cachedAdmin = process.env.ADMIN_ADDRESS || null;
+let _cachedAdminUpdatedAt = null;
+
+/**
+ * Return the currently cached admin address (or null if unknown).
+ * @returns {string | null}
+ */
+export function getCachedAdmin() {
+  return _cachedAdmin;
+}
+
+/**
+ * Update the cached admin address. Called by the event subscription and by
+ * startup config loading.
+ * @param {string | null} address
+ */
+export function setCachedAdmin(address) {
+  if (address !== null && !validateStellarAddress(address)) {
+    throw new ContractError(`Invalid admin address: ${address}`);
+  }
+  _cachedAdmin = address;
+  _cachedAdminUpdatedAt = new Date();
+}
+
+/**
+ * Timestamp of the last cached admin update, or null if never updated.
+ * @returns {Date | null}
+ */
+export function getCachedAdminUpdatedAt() {
+  return _cachedAdminUpdatedAt;
+}
+
+/**
+ * Check whether an address is the currently authoritative admin.
+ * @param {unknown} address
+ * @returns {boolean}
+ */
+export function isCurrentAdmin(address) {
+  return typeof address === "string" && _cachedAdmin !== null && address === _cachedAdmin;
+}
+
+/**
+ * Extract the new admin address from a Soroban event value. Handles both
+ * decoded SDK values (address string) and raw XDR/base64-encoded values.
+ * @param {any} event
+ * @returns {string | null}
+ */
+function _extractAdminFromEvent(event) {
+  const candidates = [
+    event?.value,
+    event?.body?.value,
+    event?.topics?.[1],
+    event?.body?.topics?.[1],
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && validateStellarAddress(candidate)) {
+      return candidate;
+    }
+    // Address objects from the SDK expose toString() / address()
+    if (candidate && typeof candidate === "object") {
+      const asString =
+        typeof candidate.address === "function" ? candidate.address() :
+        typeof candidate.toString === "function" ? candidate.toString() : null;
+      if (typeof asString === "string" && validateStellarAddress(asString)) {
+        return asString;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Poll the Soroban RPC for `admin_transferred` contract events and invoke
+ * `onAdminTransferred(newAdmin, event)` whenever a new admin is observed.
+ * The cached admin is updated before the callback runs so that request
+ * handlers immediately reject the old admin.
+ *
+ * @param {object} [options]
+ * @param {(newAdmin: string, event: any) => void | Promise<void>} [options.onAdminTransferred]
+ * @param {number} [options.intervalMs=5000] - polling interval
+ * @param {number} [options.startLedger] - ledger to start from (defaults to latest)
+ * @returns {{ stop: () => void }}
+ */
+export function subscribeAdminTransferred(options = {}) {
+  const {
+    onAdminTransferred,
+    intervalMs = 5000,
+    startLedger,
+  } = options;
+
+  let cursor = startLedger ?? null;
+  let stopped = false;
+  let timer = null;
+
+  const poll = async () => {
+    if (stopped) return;
+    try {
+      const filters = [{ type: "contract", contractIds: [CONTRACT_ID] }];
+      const request = cursor !== null
+        ? { filters, cursor }
+        : { filters, startLedger: cursor ?? 0 };
+      const response = await server().getEvents(request);
+      const events = response?.events ?? [];
+      for (const event of events) {
+        const topicNames = (event.topic ?? []).map((t) =>
+          typeof t === "string" ? t : t?.toString?.() ?? ""
+        );
+        const isAdminTransfer =
+          topicNames.some((t) => t.includes("admin_transferred")) ||
+          event?.type === "admin_transferred";
+        if (!isAdminTransfer) continue;
+        const newAdmin = _extractAdminFromEvent(event);
+        if (!newAdmin) continue;
+        if (newAdmin === _cachedAdmin) continue;
+        setCachedAdmin(newAdmin);
+        if (typeof onAdminTransferred === "function") {
+          await onAdminTransferred(newAdmin, event);
+        }
+      }
+      if (response?.cursor) cursor = response.cursor;
+    } catch (err) {
+      // Polling errors are non-fatal; log and retry on next tick.
+      console.error("[contractClient] admin_transferred poll error:", err?.message ?? err);
+    } finally {
+      if (!stopped) {
+        timer = setTimeout(poll, intervalMs);
+      }
+    }
+  };
+
+  poll();
+
+  return {
+    stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
+}
+
 export class ContractError extends Error {
   constructor(message) {
     super(message);
