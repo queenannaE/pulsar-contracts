@@ -14,6 +14,8 @@
 
 "use strict";
 
+require("./logger").installLogger("monitoring");
+
 const http = require("http");
 const { Horizon } = require("@stellar/stellar-sdk");
 const config = require("./config");

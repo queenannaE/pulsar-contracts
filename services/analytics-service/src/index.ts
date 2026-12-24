@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT
 import express from "express";
-import { randomUUID } from "crypto";
-import { createAnalyticsRouter } from "./api";
-import {
-  requestIdMiddleware,
-  errorHandler,
-  notFoundHandler,
-} from "@shared/error-middleware";
+import { createAnalyticsApp } from "./api";
+import { installLogger } from "./logger";
+
+installLogger("analytics");
 
 const PORT = Number(process.env.PORT ?? 3100);
 const DATABASE_URL = process.env.DATABASE_URL ?? "";
@@ -49,8 +46,6 @@ function waitForDrain(timeoutMs: number): Promise<void> {
 }
 
 const app = express();
-app.use(requestIdMiddleware);
-app.use(express.json());
 
 app.get("/health", (_req, res) => {
   if (shuttingDown) {
@@ -60,13 +55,7 @@ app.get("/health", (_req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
-app.use(createAnalyticsRouter(DATABASE_URL));
-
-// 404 handler for unmatched routes
-app.use(notFoundHandler);
-
-// Shared error middleware must be registered last
-app.use(errorHandler);
+app.use(createAnalyticsApp(DATABASE_URL));
 
 app.listen(PORT, () => {
   console.log(`[analytics] Service listening on port ${PORT}`);

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 import express from "express";
 import { randomUUID } from "crypto";
+import { installLogger } from "./logger.js";
 import { errorMiddleware } from "./middleware/errors.js";
 import { auditMiddleware } from "./middleware/audit.js";
 import merchantsRouter from "./routes/merchants.js";
 import paymentsRouter from "./routes/payments.js";
+
+installLogger("api");
 
 export function buildCorsOptions(env = process.env) {
   const nodeEnv = env.NODE_ENV || "development";

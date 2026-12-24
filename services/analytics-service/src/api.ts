@@ -2,6 +2,8 @@
 import express, { Request, Response, NextFunction } from "express";
 import { Pool } from "pg";
 import { AnalyticsCache, cacheTtlFromEnv } from "./cache";
+import { createRateLimiter } from "./middleware/rateLimit";
+import { intFromEnv } from "./env";
 
 /** Standard error response body shared across all services. */
 export interface ErrorBody {
@@ -28,7 +30,7 @@ export class ApiError extends Error {
 function requestIdFor(req: Request): string | undefined {
   const header = req.header("x-request-id");
   if (header) return header;
-  const local = (res0 => res0)(req as unknown as { id?: string });
+  const local = (req as unknown as { id?: string }).id;
   return typeof local === "string" ? local : undefined;
 }
 
@@ -178,7 +180,7 @@ export function requireApiKey(validKeys: Set<string>) {
   };
 }
 
-export function createAnalyticsRouter(databaseUrl: string): express.Router {
+export function createAnalyticsRouter(databaseUrl: string, pool?: Pool): express.Router {
   const router = express.Router();
   const poolConfig = {
     max: intFromEnv("ANALYTICS_DB_POOL_MAX", 10),
@@ -188,14 +190,16 @@ export function createAnalyticsRouter(databaseUrl: string): express.Router {
   console.log(
     `[analytics-service] DB pool config: max=${poolConfig.max}, idleTimeoutMillis=${poolConfig.idleTimeoutMillis}, connectionTimeoutMillis=${poolConfig.connectionTimeoutMillis}`
   );
-  const db = new Pool({ connectionString: databaseUrl, ...poolConfig });
+  const db = pool ?? new Pool({ connectionString: databaseUrl, ...poolConfig });
   const cache = new AnalyticsCache(cacheTtlFromEnv());
 
   // Require a valid API key on all analytics routes.
   router.use("/analytics", requireApiKey(loadApiKeys()));
 
-  router.get("/analytics/summary", async (req, res) => {
-    try {
+  // Runs after auth, so every request reaching it carries a valid key.
+  router.use("/analytics", createRateLimiter());
+
+  router.get("/analytics/summary", asyncHandler(async (req, res) => {
       const result = await cache.getOrCompute(cacheKeyFor(req), async () => {
         const { rows: paymentRows } = await db.query(
           "SELECT COUNT(*)::int AS payment_count, COALESCE(SUM(amount), 0)::numeric AS total_volume, COALESCE(AVG(amount), 0)::numeric AS avg_transaction_value FROM payments"
@@ -369,10 +373,10 @@ export function createAnalyticsRouter(databaseUrl: string): express.Router {
  * Builds the analytics Express app with the shared error middleware registered
  * last so every error path returns the standardized error schema.
  */
-export function createAnalyticsApp(databaseUrl: string): express.Express {
+export function createAnalyticsApp(databaseUrl: string, pool?: Pool): express.Express {
   const app = express();
   app.use(express.json());
-  app.use(createAnalyticsRouter(databaseUrl));
+  app.use(createAnalyticsRouter(databaseUrl, pool));
   app.use((_req, res) => {
     res.status(404).json({ error: { code: "NOT_FOUND", message: "Not found" } });
   });
