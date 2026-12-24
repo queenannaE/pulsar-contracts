@@ -6,6 +6,8 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ## Getting Started
 
+New to Stellar or Soroban? See the [Glossary](docs/GLOSSARY.md) for the terms used in this project.
+
 1. Fork the repository and clone your fork.
 2. Install prerequisites (see README).
 3. Create a feature branch: `git checkout -b feat/your-feature`.
@@ -147,8 +149,21 @@ contract (e.g. `contracts/payment-processing-contract`):
    add at least one success-path test and one failure-path test per new
    error variant. Reuse the `setup()`, `make_order()`, `admins()` helpers
    already defined near the top of `test.rs`.
-6. **`docs/contract-abi.json`** — add the new function's signature, inputs,
-   and outputs so off-chain consumers can discover it.
+6. **`docs/contract-abi.json`** — do **not** edit this file by hand. Regenerate
+   it from the compiled contract so off-chain consumers can discover the new
+   function:
+
+   ```bash
+   cd contracts/payment-processing-contract
+   cargo build --target wasm32-unknown-unknown --release
+   stellar contract inspect \
+     --wasm target/wasm32-unknown-unknown/release/payment_processing_contract.wasm \
+     --output json > ../../docs/contract-abi.json
+   ```
+
+   CI runs an ABI sync check that regenerates the ABI and fails the build if
+   the committed `docs/contract-abi.json` differs from the generated output,
+   so always commit the regenerated file alongside your contract change.
 7. **SDK regeneration** — if `sdk/` is generated from the ABI, re-run its
    generation script (see `sdk/README.md`) so TypeScript/JS clients pick up
    the new method.
@@ -182,8 +197,9 @@ Suppose we want admins to set a merchant's tier:
   ```
 - `test.rs`: add `test_set_merchant_tier_success` and
   `test_set_merchant_tier_unknown_merchant_fails`.
-- `docs/contract-abi.json`: add the `set_merchant_tier` entry with its
-  parameter types.
+- `docs/contract-abi.json`: regenerate it with `stellar contract inspect`
+  (see step 6 above) so the `set_merchant_tier` entry with its parameter
+  types is picked up automatically.
 - Regenerate the SDK client so `client.setMerchantTier(...)` exists.
 
 See the [README](README.md#contributing) for a link back to this guide.
@@ -266,6 +282,25 @@ cannot bypass them. Maintainers (repo admins) can view and edit the settings
 at:
 `https://github.com/queenannaE/pulsar-contracts/settings/branches`
 
+### `develop` branch protection
+
+The `develop` branch is used for pre-release integration and is protected with
+the following enforced settings:
+
+| Rule | Setting |
+|------|---------|
+| Required approving reviews | At least **1** before merging |
+| Required status checks | All CI jobs must pass (see the list above) |
+| No direct pushes | All changes must arrive via a pull request |
+| No force-pushes | `git push --force` to `develop` is rejected |
+
+Direct pushes and force-pushes to `develop` are prohibited so that no change
+can bypass CI or review before it reaches the integration branch.
+
+These rules are enforced via GitHub branch protection settings and must be
+verified in the repository settings (Settings → Branches) at:
+`https://github.com/queenannaE/pulsar-contracts/settings/branches`
+
 ## Tagging Convention
 
 Release tags **must** follow [semantic versioning](https://semver.org/) in the
@@ -287,12 +322,106 @@ git tag test
 git tag v1
 ```
 
+## Recognizing Contributors
+
+Pulsar uses the [all-contributors](https://allcontributors.org/) bot to
+acknowledge everyone who contributes, no matter how small the contribution.
+Contributors are listed in the [Contributors](README.md#contributors) section
+of the README, which is generated from the `.all-contributorsrc` configuration
+file at the repository root.
+
+### Adding a contributor via the bot
+
+Anyone can request recognition by commenting on a pull request or issue with
+the bot command:
+
+```
+@all-contributors please add @username for code, doc, test
+```
+
+The bot opens a pull request that updates `.all-contributorsrc` and regenerates
+the README table. A maintainer reviews and merges it.
+
+### Adding a contributor locally
+
+You can also update the list yourself with the
+[all-contributors CLI](https://allcontributors.org/docs/en/cli/overview):
+
+```bash
+# Add a contributor with one or more contribution types
+npx all-contributors-cli add <username> <type> [<type> ...]
+
+# Regenerate the README contributors table from .all-contributorsrc
+npx all-contributors-cli generate
+```
+
+Commit both the updated `.all-contributorsrc` and the regenerated `README.md`.
+
+### Contribution type codes
+
+Use one or more of the following codes when adding a contributor:
+
+| Code | Meaning |
+|---|---|
+| `code` | Code contributions |
+| `doc` | Documentation |
+| `test` | Tests |
+| `review` | Reviewing pull requests |
+| `maintenance` | Repository maintenance |
+| `design` | Design and UX |
+| `bug` | Bug reports and triage |
+| `ideas` | Ideas and feature proposals |
+| `infra` | Infrastructure and CI |
+| `tool` | Tooling |
+| `translation` | Translations |
+| `security` | Security work |
+| `question` | Answering questions |
+| `mentoring` | Mentoring contributors |
+| `talk` | Talks and presentations |
+| `blog` | Blog posts and articles |
+| `example` | Examples and tutorials |
+
+See the [all-contributors emoji key](https://allcontributors.org/docs/en/emoji-key)
+for the full list of supported types.
+
 ## Pull Request Guidelines
 
 - Keep PRs focused — one feature or fix per PR.
 - Write a clear description of what changed and why.
 - Reference any related issues with `Closes #<issue>`.
 - All CI checks must pass before merging.
+
+### PR Size Guidance
+
+Large pull requests are hard to review and slow down the merge process. As a
+rule of thumb, **keep PRs under 400 changed lines** (additions + deletions).
+If a change is larger, split it into smaller, logically independent PRs that
+can be reviewed and merged in sequence.
+
+Every PR is automatically labelled by the PR size labeler workflow
+(`.github/workflows/pr-size-labeler.yml`) based on its total changed lines:
+
+| Label | Changed lines |
+|---|---|
+| `size/small` | 1–100 |
+| `size/medium` | 101–250 |
+| `size/large` | 251–400 |
+| `size/xl` | 401+ |
+
+PRs larger than **400 changed lines** receive an automated warning comment
+asking the author to consider splitting the change. The warning is advisory —
+it does not block merging — but reviewers may request a split before
+approving.
+
+### Automatic Reviewer Assignment
+
+Reviewers are assigned automatically based on the paths touched by a PR via
+[`.github/CODEOWNERS`](.github/CODEOWNERS). When you open a PR, GitHub requests
+a review from the code owner(s) of the changed files. If your change spans
+areas owned by different people, each of them will be requested. Keep this in
+mind when scoping PRs: a focused PR touching one area is reviewed faster than
+one that crosses many ownership boundaries.
+=======
 
 ## Reporting Issues
 
@@ -311,27 +440,40 @@ below, applying one or more labels and setting a priority.
 
 | Label | Usage |
 |---|---|
+| `needs-triage` | Added automatically to every new issue; removed once triaged. |
 | `bug` | A defect in the code or documentation. |
 | `enhancement` | A new feature or improvement. |
 | `security` | Security-related issue; treated with elevated priority. |
 | `documentation` | Docs improvements or corrections. |
 | `question` | User questions or usage help. |
 | `good first issue` | Well-scoped task suitable for new contributors. |
+| `help wanted` | Ready for anyone to pick up; see the campaign below. |
 | `wontfix` | Out of scope or intentionally not addressed. |
 | `duplicate` | Duplicate of an existing open issue. |
 
 **Triage process**
 
-1. A maintainer reads the issue and asks for clarifying information if needed.
-2. The issue is labelled and assigned a priority (`P0`–`P3`).
-3. For bugs, the maintainer attempts to reproduce the issue and records the result in a comment.
-4. The issue is added to the project board or milestone if it will be actively worked.
+1. The [issue triage workflow](.github/workflows/issue-triage.yml) labels the new issue `needs-triage`.
+2. A maintainer reads the issue and asks for clarifying information if needed.
+3. The maintainer applies the relevant labels, assigns a priority (`P0` critical to `P3` low), and removes `needs-triage`.
+4. For bugs, the maintainer attempts to reproduce the issue and records the result in a comment.
+5. The issue is added to the project board or milestone if it will be actively worked.
 
 **SLA for first response**
 
-- All new issues receive an initial acknowledgement within **24 hours** on weekdays.
-- Critical security issues are responded to within **4 hours**.
-- Non-critical issues aim for a response within **48 hours**.
+- Critical security issues: within **4 hours**.
+- Other critical (`P0`) issues: within **48 hours**.
+- All other issues: within **1 week**.
+
+Every Monday the workflow pings the repository owner on issues that have been
+`needs-triage` for more than 7 days.
+
+**`help wanted` campaign**
+
+The same weekly run adds `help wanted` to open, unassigned `good first issue`
+items that have been triaged. To feed the campaign, maintainers label small,
+well-scoped backlog issues `good first issue` during triage. Remove
+`help wanted` when someone is assigned.
 
 ## Security Vulnerabilities
 

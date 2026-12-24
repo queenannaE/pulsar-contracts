@@ -618,6 +618,15 @@ Transfers funds. Requires merchant auth. Refund must be in `Approved` state.
 
 ---
 
+#### `get_refund(caller: Address, refund_id: Bytes) → RefundRecord`
+
+Returns the full refund record. `caller` must authenticate and be the payer,
+the merchant, or an admin.
+
+**Errors**: `RefundNotFound`, `PaymentNotFound`, `Unauthorized`
+
+---
+
 #### `get_refund_page(cursor, limit) → RefundPage`
 
 Returns a paginated, cursor-based page of refunds. This replaces the former

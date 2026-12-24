@@ -20,6 +20,7 @@ use crate::{
         SortOrder, StatusFilter, SubscriptionPlan,
     },
     PaymentContract, PaymentContractClient, MAX_CLEANUP_PERIOD, MIN_CLEANUP_PERIOD,
+    MIN_MULTISIG_EXPIRY,
 };
 
 use soroban_sdk::xdr::ToXdr;
@@ -1815,6 +1816,58 @@ fn test_set_whitelist_mode_non_admin_fails() {
     );
 }
 
+/// SC-065: Removing an address from the whitelist does NOT deactivate an
+/// already-registered merchant. The merchant stays active and can continue
+/// to receive payments unless the admin explicitly calls
+/// `deactivate_merchant`. This documents the whitelist enforcement model:
+/// the whitelist gates registration only, not ongoing merchant status.
+#[test]
+fn test_whitelist_removal_does_not_deactivate_registered_merchant() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.set_whitelist_mode(&admins(&env, &admin), &true);
+    client.approve_merchant_registration(&admins(&env, &admin), &merchant);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    assert!(client.get_merchant(&merchant).active);
+
+    // Remove the merchant from the whitelist after registration.
+    client.remove_merchant_from_whitelist(&admins(&env, &admin), &merchant);
+
+    // The existing merchant must remain active: whitelist removal is not a
+    // retroactive deactivation.
+    assert!(
+        client.get_merchant(&merchant).active,
+        "removing from whitelist must not deactivate an already-registered merchant"
+    );
+
+    // Payments to the still-active merchant continue to succeed.
+    mint(&env, &token, &payer, 5000);
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    let result = client.try_process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+    assert!(
+        result.is_ok(),
+        "expected payment to succeed for an active merchant removed from the whitelist, got {:?}",
+        result
+    );
+
+    // Only an explicit deactivation stops the merchant from receiving payments.
+    client.deactivate_merchant(&merchant);
+    assert!(!client.get_merchant(&merchant).active);
+}
+
 // ── Archive / cleanup tests ───────────────────────────────────────────────────
 
 #[test]
@@ -2036,6 +2089,39 @@ fn test_cleanup_expired_payments() {
     }
 }
 
+/// T-047: A payment still inside the configured cleanup window is kept.
+#[test]
+fn test_cleanup_keeps_payment_within_window() {
+    let (env, client) = setup();
+    let (admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+    let paid_at = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001")).paid_at;
+    client.set_payment_cleanup_period(&admins(&env, &admin), &86_400);
+
+    // One second before the window ends, and exactly at the inclusive boundary.
+    for now in [paid_at + 86_399, paid_at + 86_400] {
+        env.ledger().with_mut(|l| l.timestamp = now);
+        assert_eq!(client.cleanup_expired_payments(&admins(&env, &admin)), 0);
+        let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+        assert_eq!(record.paid_at, paid_at);
+    }
+}
+
+/// T-047: A payment is removed once the configured cleanup window has passed.
+#[test]
+fn test_cleanup_removes_payment_past_window() {
+    let (env, client) = setup();
+    let (admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+    let paid_at = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001")).paid_at;
+    client.set_payment_cleanup_period(&admins(&env, &admin), &86_400);
+
+    env.ledger().with_mut(|l| l.timestamp = paid_at + 86_401);
+    assert_eq!(client.cleanup_expired_payments(&admins(&env, &admin)), 1);
+    assert_eq!(
+        client.try_get_payment_by_id(&payer, &bytes(&env, "ORDER_001")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+}
+
 /// T-012: Some expired, some not — only expired payments are removed.
 #[test]
 fn test_cleanup_some_expired_leaves_recent() {
@@ -2245,7 +2331,7 @@ fn test_full_payment_refund_dispute_lifecycle() {
         &str(&env, "Customer request"),
     );
 
-    let refund = client.get_refund(&refund_id);
+    let refund = client.get_refund(&payer, &refund_id);
     assert_eq!(refund.status, RefundStatus::Pending);
     assert_eq!(refund.amount, 500);
     assert_eq!(refund.order_id, bytes(&env, "ORDER_001"));
@@ -2258,7 +2344,7 @@ fn test_full_payment_refund_dispute_lifecycle() {
     // 4. Merchant rejects the refund.
     client.reject_refund(&merchant, &refund_id, &None);
 
-    let refund = client.get_refund(&refund_id);
+    let refund = client.get_refund(&payer, &refund_id);
     assert_eq!(refund.status, RefundStatus::Rejected);
 
     let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
@@ -2269,7 +2355,7 @@ fn test_full_payment_refund_dispute_lifecycle() {
     // 5. Payer disputes the rejection.
     client.dispute_refund(&payer, &refund_id, &str(&env, "Merchant refused valid refund"));
 
-    let refund = client.get_refund(&refund_id);
+    let refund = client.get_refund(&payer, &refund_id);
     assert_eq!(refund.status, RefundStatus::Disputed);
 
     let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
@@ -2280,7 +2366,7 @@ fn test_full_payment_refund_dispute_lifecycle() {
     // 6. Admin resolves the dispute in the payer's favour.
     client.resolve_dispute(&admins(&env, &admin), &refund_id, &true);
 
-    let refund = client.get_refund(&refund_id);
+    let refund = client.get_refund(&payer, &refund_id);
     assert_eq!(refund.status, RefundStatus::Completed);
 
     let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
@@ -2502,6 +2588,41 @@ fn test_initiate_multisig_merchant_not_found_fails() {
         client.try_initiate_multisig_payment(&signer1, &bytes(&env, "MS_NOMERCHANT"), &order, &signers),
         Err(Ok(PaymentError::MerchantNotFound))
     );
+}
+
+/// SC-060: Setting the default multisig expiry to 0 would make every multisig
+/// payment expire immediately, so it must be rejected with `InvalidInput`.
+#[test]
+fn test_set_default_multisig_expiry_zero_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_default_multisig_expiry(&admins(&env, &admin), &0),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-060: A multisig expiry one second below `MIN_MULTISIG_EXPIRY` must be
+/// rejected with `InvalidInput`.
+#[test]
+fn test_set_default_multisig_expiry_below_min_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    assert_eq!(
+        client.try_set_default_multisig_expiry(&admins(&env, &admin), &(MIN_MULTISIG_EXPIRY - 1)),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-060: `MIN_MULTISIG_EXPIRY` is an inclusive lower bound and must be accepted.
+#[test]
+fn test_set_default_multisig_expiry_at_min_accepted() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.set_default_multisig_expiry(&admins(&env, &admin), &MIN_MULTISIG_EXPIRY);
 }
 
 #[test]
@@ -4327,6 +4448,50 @@ fn test_payment_non_allowlisted_token_accepted_after_allowlist_explicitly_disabl
     assert_ne!(result, Err(Ok(PaymentError::TokenNotAllowed)));
 }
 
+// ── T-044: get_refund access control ──────────────────────────────────────────
+
+#[test]
+fn test_get_refund_unauthorized_fails() {
+    let (env, client) = setup();
+    let (admin, merchant, payer, _token) = setup_paid_order(&env, &client);
+    let refund_id = bytes(&env, "REFUND_001");
+    client.initiate_refund(&payer, &refund_id, &bytes(&env, "ORDER_001"), &500, &str(&env, "reason"));
+
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_get_refund(&stranger, &refund_id),
+        Err(Ok(PaymentError::Unauthorized))
+    );
+    // Payer, merchant and admin can all read the same refund.
+    for caller in [&payer, &merchant, &admin] {
+        assert_eq!(client.get_refund(caller, &refund_id).amount, 500);
+    }
+}
+
+// ── SC-075: zero token address ────────────────────────────────────────────────
+
+/// With the allowlist disabled, a zero-byte token address (contract or account
+/// form) returns `InvalidInput` rather than trapping in the token client.
+#[test]
+fn test_payment_zero_token_address_fails() {
+    let (env, client) = setup();
+    let (_admin, merchant, payer, _token) = setup_paid_order(&env, &client);
+    for zero in [
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ] {
+        let token = Address::from_string(&str(&env, zero));
+        let mut order = make_order(&env, &merchant, &payer, &token);
+        order.order_id = bytes(&env, "ORDER_ZERO_TOKEN");
+        assert_eq!(
+            client.try_process_payment_with_signature(
+                &payer, &order, &zero_sig(&env), &zero_key(&env)
+            ),
+            Err(Ok(PaymentError::InvalidInput))
+        );
+    }
+}
+
 // ── #378: per-payer daily spend limit tests ───────────────────────────────────
 
 #[test]
@@ -4448,4 +4613,5 @@ fn test_register_deactivated_merchant_address() {
         ),
         Err(Ok(PaymentError::MerchantAlreadyRegistered))
     );
+}
 }

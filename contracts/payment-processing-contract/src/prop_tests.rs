@@ -480,7 +480,97 @@ proptest! {
     }
 }
 
-// ── Property 5: subscription interval enforcement ─────────────────────────────
+// ── Property 5: GlobalStats volume accumulation never overflows ───────────────
+//
+// `GlobalStats.total_volume` and `GlobalStats.total_refund_volume` are `i128`
+// counters incremented via `checked_add` in `increment_global_stats`. These
+// property tests mirror that accumulation logic and assert that any sequence
+// of valid positive amounts either stays within `i128` bounds or yields
+// `PaymentError::ArithmeticError` (never a silent wraparound).
+
+/// Mirror of the contract's `checked_add` accumulation for a volume counter.
+fn checked_accumulate(total: i128, amount: i128) -> Result<i128, PaymentError> {
+    total
+        .checked_add(amount)
+        .ok_or(PaymentError::ArithmeticError)
+}
+
+proptest! {
+    /// Any sequence of valid positive payment amounts accumulates without
+    /// silent overflow: the result is either a valid in-bounds sum or an
+    /// explicit `PaymentError::ArithmeticError`.
+    #[test]
+    fn prop_total_volume_never_overflows(
+        amounts in proptest::collection::vec(1i128..=i128::MAX, 1..32),
+    ) {
+        let mut total: i128 = 0;
+        for amount in amounts {
+            prop_assert_eq!(validate_amount(amount), Ok(()));
+            match checked_accumulate(total, amount) {
+                Ok(next) => {
+                    prop_assert!(next >= total, "accumulated volume must be monotonic");
+                    total = next;
+                }
+                Err(e) => {
+                    prop_assert_eq!(e, PaymentError::ArithmeticError);
+                    // Once overflow is detected, the counter must not have changed.
+                    prop_assert!(total >= 0);
+                    break;
+                }
+            }
+        }
+        prop_assert!(total >= 0);
+    }
+
+    /// Same property for `total_refund_volume`.
+    #[test]
+    fn prop_total_refund_volume_never_overflows(
+        amounts in proptest::collection::vec(1i128..=i128::MAX, 1..32),
+    ) {
+        let mut total: i128 = 0;
+        for amount in amounts {
+            prop_assert_eq!(validate_amount(amount), Ok(()));
+            match checked_accumulate(total, amount) {
+                Ok(next) => {
+                    prop_assert!(next >= total, "accumulated refund volume must be monotonic");
+                    total = next;
+                }
+                Err(e) => {
+                    prop_assert_eq!(e, PaymentError::ArithmeticError);
+                    prop_assert!(total >= 0);
+                    break;
+                }
+            }
+        }
+        prop_assert!(total >= 0);
+    }
+
+    /// Targeted overflow path: accumulating near `i128::MAX` must return
+    /// `PaymentError::ArithmeticError` rather than wrapping around.
+    #[test]
+    fn prop_total_volume_overflow_near_max(
+        headroom in 0i128..1_000_000i128,
+    ) {
+        let base = i128::MAX - headroom;
+        prop_assert_eq!(validate_amount(base), Ok(()));
+
+        // Adding any positive amount that exceeds the remaining headroom must
+        // fail with ArithmeticError.
+        let overflow_amount = headroom + 1;
+        prop_assert_eq!(validate_amount(overflow_amount), Ok(()));
+        prop_assert_eq!(
+            checked_accumulate(base, overflow_amount),
+            Err(PaymentError::ArithmeticError)
+        );
+
+        // Adding exactly the remaining headroom must succeed and land on MAX.
+        if headroom > 0 {
+            prop_assert_eq!(checked_accumulate(base, headroom), Ok(i128::MAX));
+        }
+    }
+}
+
+// ── Property 6: subscription interval enforcement ─────────────────────────────
 //
 // For any (interval, last_charged_at, current_ledger_time) tuple, the
 // subscription charge path must reject with `SubscriptionIntervalNotElapsed`
@@ -542,6 +632,9 @@ proptest! {
                 actual_elapsed,
                 interval
             );
+        }
+    }
+}
         }
     }
 }

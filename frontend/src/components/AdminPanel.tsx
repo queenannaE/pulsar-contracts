@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useAdminAuth } from "../hooks/useAdminAuth";
 import { useAuditLog } from "../hooks/useAuditLog";
 import { useContractCall } from "../hooks/useContractCall";
-import { Spinner, ErrorMessage, SuccessBanner } from "./ContractCallStatus";
+import { Spinner, LoadingButton, ErrorMessage, SuccessBanner } from "./ContractCallStatus";
 import { ErrorBoundary } from "./ErrorBoundary";
 
 interface GlobalStats {
@@ -60,6 +60,65 @@ function AdminPanelContent({
   const [merchants, setMerchants] = useState<Merchant[]>([]);
   const [tab, setTab] = useState<"stats" | "merchants" | "log">("stats");
   const [pendingDeactivation, setPendingDeactivation] = useState<Merchant | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!pendingDeactivation) return;
+
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    // Remember the element that opened the dialog so focus can be restored.
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    triggerRef.current = previouslyFocused;
+
+    const getFocusable = (): HTMLElement[] => {
+      const selector =
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(dialog.querySelectorAll<HTMLElement>(selector)).filter(
+        el => el.offsetParent !== null || el === document.activeElement
+      );
+    };
+
+    // Move focus to the first interactive element in the dialog.
+    const focusable = getFocusable();
+    (focusable[0] ?? dialog).focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = getFocusable();
+      if (items.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      const trigger = triggerRef.current;
+      if (trigger && typeof trigger.focus === "function") {
+        trigger.focus();
+      }
+      triggerRef.current = null;
+    };
+  }, [pendingDeactivation]);
 
   async function loadStats() {
     await statsCall.execute(async () => {
@@ -171,13 +230,14 @@ function AdminPanelContent({
       {/* Stats tab */}
       {tab === "stats" && (
         <div className="space-y-3">
-          <button
+          <LoadingButton
             onClick={loadStats}
-            disabled={statsCall.state.status === "loading"}
-            className="rounded-lg bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] disabled:opacity-50 text-white py-1.5 px-4 text-sm font-medium transition-colors flex items-center gap-2"
+            loading={statsCall.state.status === "loading"}
+            loadingLabel="Loading…"
+            className="rounded-lg bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white py-1.5 px-4 text-sm font-medium transition-colors flex items-center gap-2"
           >
-            {statsCall.state.status === "loading" ? <Spinner label="Loading…" /> : "Refresh Stats"}
-          </button>
+            Refresh Stats
+          </LoadingButton>
           {statsCall.state.status === "error" && <ErrorMessage message={statsCall.state.message} />}
           {stats && (
             <dl className="grid grid-cols-3 gap-4">
@@ -194,13 +254,14 @@ function AdminPanelContent({
             </dl>
           )}
           <div className="pt-2">
-            <button
+            <LoadingButton
               onClick={handleCleanup}
-              disabled={cleanupCall.state.status === "loading"}
-              className="rounded-lg border border-[var(--color-border)] hover:bg-[var(--color-surface)] disabled:opacity-50 text-[var(--color-text)] py-1.5 px-4 text-sm transition-colors flex items-center gap-2"
+              loading={cleanupCall.state.status === "loading"}
+              loadingLabel="Running…"
+              className="rounded-lg border border-[var(--color-border)] hover:bg-[var(--color-surface)] text-[var(--color-text)] py-1.5 px-4 text-sm transition-colors flex items-center gap-2"
             >
-              {cleanupCall.state.status === "loading" ? <Spinner label="Running…" /> : "Trigger Cleanup"}
-            </button>
+              Trigger Cleanup
+            </LoadingButton>
             {cleanupCall.state.status === "success" && <SuccessBanner txHash={cleanupCall.state.txHash} />}
             {cleanupCall.state.status === "error" && <ErrorMessage message={cleanupCall.state.message} />}
           </div>
@@ -210,13 +271,14 @@ function AdminPanelContent({
       {/* Merchants tab */}
       {tab === "merchants" && (
         <div className="space-y-3">
-          <button
+          <LoadingButton
             onClick={loadMerchants}
-            disabled={merchantsCall.state.status === "loading"}
-            className="rounded-lg bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] disabled:opacity-50 text-white py-1.5 px-4 text-sm font-medium transition-colors flex items-center gap-2"
+            loading={merchantsCall.state.status === "loading"}
+            loadingLabel="Loading…"
+            className="rounded-lg bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white py-1.5 px-4 text-sm font-medium transition-colors flex items-center gap-2"
           >
-            {merchantsCall.state.status === "loading" ? <Spinner label="Loading…" /> : "Load Merchants"}
-          </button>
+            Load Merchants
+          </LoadingButton>
           {merchantsCall.state.status === "error" && <ErrorMessage message={merchantsCall.state.message} />}
           {merchantsCall.state.status === "loading" && merchants.length === 0 && (
             <div className="space-y-2" aria-hidden="true">
@@ -271,28 +333,35 @@ function AdminPanelContent({
 
       {/* Deactivation confirmation modal */}
       {pendingDeactivation && (
-        <div className="admin-modal-overlay">
-          <div className="admin-modal" role="dialog" aria-modal="true" aria-labelledby="deactivate-modal-title">
-            <h2 id="deactivate-modal-title" className="admin-modal-title">
+        <div className="admin-panel__modal-overlay">
+          <div
+            ref={dialogRef}
+            className="admin-panel__modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="deactivate-modal-title"
+            tabIndex={-1}
+          >
+            <h2 id="deactivate-modal-title" className="admin-panel__modal-title">
               Deactivate {pendingDeactivation.name}? This cannot be undone from this UI.
             </h2>
-            <p className="admin-modal-warning">
+            <p className="admin-panel__modal-warning">
               ⚠️ This will immediately deactivate the merchant and cannot be reversed from this interface.
             </p>
-            <div className="admin-modal-actions">
+            <div className="admin-panel__modal-actions">
               <button
                 onClick={() => {
                   const address = pendingDeactivation.address;
                   setPendingDeactivation(null);
                   handleDeactivate(address);
                 }}
-                className="admin-modal-confirm"
+                className="admin-panel__modal-confirm"
               >
                 Confirm
               </button>
               <button
                 onClick={() => setPendingDeactivation(null)}
-                className="admin-modal-cancel"
+                className="admin-panel__modal-cancel"
               >
                 Cancel
               </button>

@@ -369,6 +369,21 @@ pub enum DataKey {
     RefundGraceBuffer,
     WhitelistEnabled,
     Whitelist(Address),
+    /// When `true`, `process_payment` (and other payment-time entry points)
+    /// additionally require the merchant to still be present on the whitelist
+    /// at payment time, not just at registration time (SC-065).
+    ///
+    /// Whitelist enforcement semantics:
+    /// - `WhitelistEnabled` gates **registration** only. Removing an address
+    ///   from the whitelist (`Whitelist(Address)` set to `false`/removed) does
+    ///   **not** deactivate an already-registered merchant; use
+    ///   `deactivate_merchant` for that.
+    /// - `EnforceWhitelistOnPayment` (default `false`) opts into stricter
+    ///   behaviour: payments to a merchant that is no longer whitelisted are
+    ///   rejected. This is intended for deployments that treat the whitelist as
+    ///   a live trust list rather than a registration gate.
+    /// - See `docs/adr/ADR-whitelist-enforcement.md` for the full model.
+    EnforceWhitelistOnPayment,
     OrderRefundCount(Bytes),
     ArchivedPayment(Bytes),
     TokenAllowlistEnabled,

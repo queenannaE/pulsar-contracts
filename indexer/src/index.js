@@ -26,6 +26,7 @@ const {
   DATABASE_URL,
   PORT = 3001,
   START_LEDGER,
+  EVENTS_RETENTION_DAYS = 90,
 } = process.env;
 
 const db = new Pool({ connectionString: DATABASE_URL });
@@ -247,11 +248,51 @@ async function handlePaymentArchived(event) {
   );
 }
 
+/**
+ * Cleanup job: delete events older than EVENTS_RETENTION_DAYS.
+ * Runs periodically to prevent the events table from growing indefinitely.
+ */
+async function cleanupOldEvents() {
+  if (shuttingDown) return;
+
+  const retentionDays = Number(EVENTS_RETENTION_DAYS) || 90;
+  const cleanupRequestId = crypto.randomUUID();
+
+  try {
+    logWithRequestId(cleanupRequestId, `Running cleanup job: deleting events older than ${retentionDays} days`);
+
+    const result = await db.query(
+      `DELETE FROM events WHERE created_at < NOW() - INTERVAL '1 day' * $1`,
+      [retentionDays]
+    );
+
+    logWithRequestId(cleanupRequestId, `Cleanup job complete: deleted ${result.rowCount} event rows`);
+  } catch (err) {
+    logErrorWithRequestId(cleanupRequestId, 'Cleanup job error:', err.message);
+  }
+}
+
+/**
+ * Schedule periodic cleanup of old events.
+ * Runs once per day at a fixed time (2 AM UTC approximation).
+ */
+function scheduleCleanupJob() {
+  const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // Once per day
+  setInterval(() => {
+    cleanupOldEvents().catch(err => console.error('Scheduled cleanup error:', err.message));
+  }, CLEANUP_INTERVAL_MS);
+
+  // Run once at startup after a short delay
+  setTimeout(() => {
+    cleanupOldEvents().catch(err => console.error('Initial cleanup error:', err.message));
+  }, 5000);
+}
+
 async function poll() {
   if (shuttingDown) return;
 
   const rpc = new SorobanRpc.Server(HORIZON_URL);
-  const startLedger = (await getLastIndexedLedger()) + 1;
+  const startLedger = await resolveStartLedger();
 
   const pollRequestId = crypto.randomUUID();
   logWithRequestId(pollRequestId, `Polling events from ledger ${startLedger} for contract ${CONTRACT_ID}`);
@@ -283,8 +324,6 @@ async function poll() {
     if (response.events.length) {
       logWithRequestId(pollRequestId, `Indexed ${response.events.length} events`);
     }
-
-    consecutiveErrors = 0;
   } catch (err) {
     logErrorWithRequestId(pollRequestId, 'Poll error:', err.message);
   }
@@ -295,4 +334,7 @@ async function poll() {
 
 ensurePaymentsTable()
   .catch(err => console.error('Failed to ensure payments table:', err.message))
-  .finally(() => poll());
+  .finally(() => {
+    scheduleCleanupJob();
+    poll();
+  });

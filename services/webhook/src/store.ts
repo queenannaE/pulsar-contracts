@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 import { Pool, PoolClient } from 'pg';
+import { decryptSecret, encryptSecret } from './secrets';
+import { generateSecret } from './signature';
+
+export type WebhookStatus = 'pending' | 'confirmed';
 
 export interface WebhookRegistration {
   merchantAddress: string;
   url: string;
-  status: WebhookStatus;
-  challengeToken: string;
-  createdAt: number;
+  status?: WebhookStatus;
+  challengeToken?: string;
   registeredAt: number;
   confirmedAt?: number;
 }
@@ -15,6 +18,11 @@ export interface WebhookRegistration {
 const store = new Map<string, WebhookRegistration>();
 
 let pool: Pool | null = null;
+
+/** Override the pool (used by tests). */
+export function setPool(override: Pool | null): void {
+  pool = override;
+}
 
 function getPool(): Pool {
   if (!pool) {
@@ -32,12 +40,29 @@ const CREATE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS webhooks (
   merchant_address TEXT PRIMARY KEY,
   url TEXT NOT NULL,
-  registered_at BIGINT NOT NULL
+  registered_at BIGINT NOT NULL,
+  secret_encrypted TEXT
 );
+ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS secret_encrypted TEXT;
+
+CREATE TABLE IF NOT EXISTS dlq_entries (
+  id TEXT PRIMARY KEY,
+  merchant_address TEXT,
+  url TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  first_attempt_at TIMESTAMPTZ NOT NULL,
+  failed_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL,
+  last_error TEXT NOT NULL,
+  last_replay_at TIMESTAMPTZ,
+  replay_attempts INTEGER NOT NULL DEFAULT 0,
+  replayed BOOLEAN NOT NULL DEFAULT FALSE
+);
+ALTER TABLE dlq_entries ADD COLUMN IF NOT EXISTS merchant_address TEXT;
 `;
 
 /**
- * Ensures the webhooks table exists and loads all registrations into the
+ * Ensures the service's tables exist and loads all registrations into the
  * in-memory cache. Call once on service startup.
  */
 export async function initStore(): Promise<void> {
@@ -75,20 +100,40 @@ export async function closeStore(): Promise<void> {
   }
 }
 
+/**
+ * Registers a URL and issues a new signing secret, replacing any previous one.
+ * The plaintext secret is only returned here; it is stored encrypted in the
+ * database and never kept in the in-memory cache.
+ */
 export async function registerWebhook(
   merchantAddress: string,
   url: string,
-): Promise<WebhookRegistration> {
+): Promise<WebhookRegistration & { secret: string }> {
+  const secret = generateSecret();
   const reg: WebhookRegistration = { merchantAddress, url, registeredAt: Date.now() };
   await getPool().query(
-    `INSERT INTO webhooks (merchant_address, url, registered_at)
-     VALUES ($1, $2, $3)
+    `INSERT INTO webhooks (merchant_address, url, registered_at, secret_encrypted)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (merchant_address)
-     DO UPDATE SET url = EXCLUDED.url, registered_at = EXCLUDED.registered_at`,
-    [reg.merchantAddress, reg.url, reg.registeredAt],
+     DO UPDATE SET url = EXCLUDED.url, registered_at = EXCLUDED.registered_at,
+                   secret_encrypted = EXCLUDED.secret_encrypted`,
+    [reg.merchantAddress, reg.url, reg.registeredAt, encryptSecret(secret, merchantAddress)],
   );
   store.set(merchantAddress, reg);
-  return reg;
+  return { ...reg, secret };
+}
+
+/** Load and decrypt a merchant's signing secret from the database. */
+export async function getWebhookSecret(merchantAddress: string): Promise<string> {
+  const { rows } = await getPool().query<{ secret_encrypted: string | null }>(
+    'SELECT secret_encrypted FROM webhooks WHERE merchant_address = $1',
+    [merchantAddress],
+  );
+  const encrypted = rows[0]?.secret_encrypted;
+  if (!encrypted) {
+    throw new Error(`No signing secret for merchant ${merchantAddress}; re-register the webhook`);
+  }
+  return decryptSecret(encrypted, merchantAddress);
 }
 
 /**

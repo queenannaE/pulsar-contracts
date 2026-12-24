@@ -14,7 +14,9 @@
 
 "use strict";
 
+const fs = require("fs");
 const http = require("http");
+const https = require("https");
 const { Horizon } = require("@stellar/stellar-sdk");
 const config = require("./config");
 const { Metrics } = require("./metrics");
@@ -488,13 +490,17 @@ async function gracefulShutdown(signal) {
   process.exit(0);
 }
 
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+// Only start the service when run directly, so tests can import the module
+// without opening network connections or timers.
+if (require.main === module) {
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-main().catch((err) => {
-  console.error("[monitor] Fatal error:", err);
-  process.exit(1);
-});
+  main().catch((err) => {
+    console.error("[monitor] Fatal error:", err);
+    process.exit(1);
+  });
+}
 
 // SEC-023: expose the redaction helper for unit testing.
-module.exports = { redactUrl };
+module.exports = { redactUrl, checkAnomalies, metrics };

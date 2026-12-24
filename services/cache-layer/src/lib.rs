@@ -88,8 +88,12 @@ impl Cache for MemoryCache {
                 self.metrics.lock().unwrap().misses += 1;
                 return Ok(None);
             }
+            let value = entry.value.clone();
+            // Mark as most-recently-used by moving to the back of the order deque.
+            state.order.retain(|k| k != key);
+            state.order.push_back(key.clone());
             self.metrics.lock().unwrap().hits += 1;
-            return Ok(Some(entry.value.clone()));
+            return Ok(Some(value));
         }
         self.metrics.lock().unwrap().misses += 1;
         Ok(None)
@@ -98,9 +102,9 @@ impl Cache for MemoryCache {
     fn set(&self, key: CacheKey, value: CacheValue, ttl_seconds: u64) -> Result<(), CacheError> {
         let mut state = self.state.lock().unwrap();
         let expires_at = Instant::now() + Duration::from_secs(ttl_seconds);
-        if !state.store.contains_key(&key) {
-            state.order.push_back(key.clone());
-        }
+        // Refresh the key's position so it becomes most-recently-used.
+        state.order.retain(|k| k != &key);
+        state.order.push_back(key.clone());
         state.store.insert(key, MemoryEntry { value, expires_at });
         self.prune_if_needed(&mut state);
         Ok(())
@@ -162,6 +166,35 @@ mod tests {
         assert_eq!(cache.get(&"k2".to_string()).expect("get should succeed"), Some(b"v2".to_vec()));
         assert_eq!(cache.get(&"k3".to_string()).expect("get should succeed"), Some(b"v3".to_vec()));
         assert_eq!(cache.metrics().evictions, 1);
+    }
+
+    #[test]
+    fn memory_cache_lru_evicts_least_recently_used() {
+        let cache = MemoryCache::new(2);
+        cache.set("k1".to_string(), b"v1".to_vec(), 60).unwrap();
+        cache.set("k2".to_string(), b"v2".to_vec(), 60).unwrap();
+        // Access k1 so k2 becomes the least-recently-used entry.
+        assert_eq!(cache.get(&"k1".to_string()).expect("get should succeed"), Some(b"v1".to_vec()));
+        cache.set("k3".to_string(), b"v3".to_vec(), 60).unwrap();
+
+        assert!(cache.get(&"k2".to_string()).expect("get should succeed").is_none(), "k2 should be evicted");
+        assert_eq!(cache.get(&"k1".to_string()).expect("get should succeed"), Some(b"v1".to_vec()));
+        assert_eq!(cache.get(&"k3".to_string()).expect("get should succeed"), Some(b"v3".to_vec()));
+        assert_eq!(cache.metrics().evictions, 1);
+    }
+
+    #[test]
+    fn memory_cache_eviction_count_tracks_multiple_evictions() {
+        let cache = MemoryCache::new(2);
+        for i in 0..5 {
+            cache.set(format!("k{i}"), vec![i as u8], 60).unwrap();
+        }
+        assert_eq!(cache.metrics().evictions, 3);
+        assert!(cache.get(&"k0".to_string()).expect("get should succeed").is_none());
+        assert!(cache.get(&"k1".to_string()).expect("get should succeed").is_none());
+        assert!(cache.get(&"k2".to_string()).expect("get should succeed").is_none());
+        assert_eq!(cache.get(&"k3".to_string()).expect("get should succeed"), Some(vec![3]));
+        assert_eq!(cache.get(&"k4".to_string()).expect("get should succeed"), Some(vec![4]));
     }
 
     #[test]

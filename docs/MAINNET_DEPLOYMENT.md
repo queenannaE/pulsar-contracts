@@ -15,6 +15,19 @@ contract.
 Work through this list before touching mainnet. Do not skip items because
 "it worked on testnet."
 
+This list is the reference; live status is tracked in a pinned issue:
+
+1. A maintainer opens an issue from the **Mainnet deployment checklist**
+   template, assigns an owner to each item, and pins it. The
+   `mainnet-checklist` label must exist in the repository.
+2. Owners tick items as they finish. Close the issue as completed once all are
+   ticked.
+3. Run `gh workflow run mainnet-gate.yml` and deploy only if it passes. Any
+   future automated mainnet deploy job must call this workflow and depend on it
+   through `needs`.
+
+Keep the template and this list in sync when changing either.
+
 - [ ] **Security audit / review completed.** See
       [`docs/security-audit.md`](security-audit.md) for the project's audit
       status; do not deploy unaudited changes straight to mainnet.
@@ -315,6 +328,35 @@ Notes for production:
   to the public internet — terminate TLS at a proxy in front of them.
 - To roll back, change `RELEASE_TAG` to the previous release and re-run
   `docker compose pull && docker compose up -d`.
+
+## Access logs (API and analytics services)
+
+The `api` and `analytics-service` services use
+[`morgan`](https://github.com/expressjs/morgan) as HTTP request-logging
+middleware. No extra configuration is required to enable it, but the format
+depends on `NODE_ENV`:
+
+| `NODE_ENV` | Morgan format | Output |
+| --- | --- | --- |
+| `production` | `combined` (Apache-style: remote address, timestamp, method, URL, status, response size, referrer, user agent) | stdout |
+| anything else (e.g. `development`) | `dev` (concise, colourised status/method/response-time line) | stdout |
+
+- **Output goes to stdout**, not to a file. The container runtime (Docker,
+  Kubernetes, systemd, etc.) captures stdout and forwards it to your log
+  aggregator, so `docker compose logs -f api` / `docker compose logs -f
+  analytics-service` shows the same stream that ships to your log pipeline.
+  Do not add file-based log rotation for these services; configure retention
+  in the aggregator instead.
+- **Set `NODE_ENV=production`** in the production override so the full
+  `combined` format is emitted. Leaving it unset falls back to the terse
+  `dev` format, which omits the fields (remote address, user agent, referrer)
+  most useful for auditing.
+- **Secrets are redacted.** Request URLs are logged with sensitive query
+  parameters (e.g. `token`, `access_token`, `api_key`, `secret`,
+  `signature`) replaced by `[REDACTED]`, and `Authorization` / `Cookie`
+  headers are never included in the log line. Do not add custom log
+  middleware that echoes raw headers or request bodies, and never log
+  environment variables or webhook signing secrets.
 
 ## See also
 

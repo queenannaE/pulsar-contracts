@@ -111,6 +111,21 @@
   max-width: 420px;
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1),
     0 10px 10px -5px rgba(0, 0, 0, 0.04);
+  overflow: visible;
+}
+
+.admin-panel__modal:focus {
+  outline: none;
+}
+
+.admin-panel__modal button:focus-visible,
+.admin-panel__modal [href]:focus-visible,
+.admin-panel__modal input:focus-visible,
+.admin-panel__modal select:focus-visible,
+.admin-panel__modal textarea:focus-visible,
+.admin-panel__modal [tabindex]:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 .admin-panel__modal-title {

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 import express from "express";
-import crypto from "crypto";
+import crypto, { randomUUID } from "crypto";
 import { registerWebhook, getWebhook, deleteWebhook } from "./store";
 import { checkDependencies, ComponentStatus } from "./health";
 import * as dlq from "./dlq";
-import { deliver, validateWebhookUrlScheme } from "./deliver";
+import { assertSecureUrl, deliver, deliverOnce } from "./deliver";
+import { ApiError, errorHandler, notFoundHandler } from "./errors";
 import { StrKey } from "@stellar/stellar-sdk";
 
 // ── Webhook registration handshake ──────────────────────────────────────────
@@ -67,7 +68,6 @@ async function sendChallenge(url: string, merchantAddress: string, token: string
 
 export function createRouter(rpcUrl: string, contractId: string): express.Router {
   const router = express.Router();
-  router.use(requestIdMiddleware);
   router.use(express.json());
 
   // ── Request correlation ────────────────────────────────────────────────────
@@ -202,7 +202,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   // Creates a pending registration and sends a challenge token to the target
   // URL.  The registration is NOT active until the target echoes the token
   // back via POST /webhooks/:merchantAddress/verify.
-  router.post("/webhooks", async (req, res) => {
+  router.post("/webhooks", async (req, res, next) => {
     const { merchantAddress, url } = req.body as { merchantAddress?: string; url?: string };
     if (!merchantAddress || !url) {
       next(
@@ -227,19 +227,20 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
       next(new ApiError("VALIDATION_ERROR", "url is not a valid URL", 400));
       return;
     }
-    const schemeCheck = validateWebhookUrlScheme(url);
-    if (!schemeCheck.ok) {
-      res.status(400).json({ error: schemeCheck.error });
+    try {
+      assertSecureUrl(url);
+    } catch (err) {
+      next(new ApiError("VALIDATION_ERROR", (err as Error).message, 400));
       return;
     }
-    if (schemeCheck.insecure) {
-      console.warn(
-        `[webhook] Registering insecure (http:) webhook URL for merchant ${merchantAddress}: ${url}`
-      );
+    try {
+      // The response carries the signing secret; it is not retrievable later.
+      const reg = await registerWebhook(merchantAddress, url);
+      logRequest(req, "webhook registered", { merchantAddress });
+      res.status(201).json(reg);
+    } catch (err) {
+      next(err);
     }
-    const reg = registerWebhook(merchantAddress, url);
-    logRequest(req, "webhook registered", { merchantAddress });
-    res.status(201).json(reg);
   });
 
   // GET /webhooks/:merchantAddress — retrieve registration
@@ -253,8 +254,9 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   });
 
   // DELETE /webhooks/:merchantAddress — remove registration
-  router.delete("/webhooks/:merchantAddress", (req, res, next) => {
-    const deleted = deleteWebhook(req.params.merchantAddress);
+  router.delete("/webhooks/:merchantAddress", async (req, res, next) => {
+    const deleted = await deleteWebhook(req.params.merchantAddress).catch(next);
+    if (deleted === undefined) return;
     if (!deleted) {
       next(new ApiError("NOT_FOUND", "Webhook registration not found", 404));
       return;
@@ -320,7 +322,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
     };
 
     try {
-      const result = await deliverOnce(reg.url, payload);
+      const result = await deliverOnce(merchantAddress, reg.url, payload, res.locals.requestId);
       res.status(200).json({
         success: result.statusCode >= 200 && result.statusCode < 300,
         targetUrl: reg.url,
@@ -346,12 +348,13 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   // GET /admin/dlq — list all DLQ entries (newest first)
   // Query params:
   //   url_prefix — filter to entries whose target URL starts with this string
-  router.get("/admin/dlq", (_req, res) => {
+  router.get("/admin/dlq", async (_req, res, next) => {
     const urlPrefix =
       typeof _req.query["url_prefix"] === "string"
         ? _req.query["url_prefix"]
         : undefined;
-    const entries = dlq.listEntries(urlPrefix);
+    const entries = await dlq.listEntries(urlPrefix).catch(next);
+    if (!entries) return;
     res.json({
       depth: dlq.depth(),
       threshold: dlq.DLQ_ALERT_THRESHOLD,
@@ -361,8 +364,12 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   });
 
   // GET /admin/dlq/:id — inspect a single DLQ entry
-  router.get("/admin/dlq/:id", (req, res, next) => {
-    const entry = dlq.getEntry(req.params.id);
+  router.get("/admin/dlq/:id", async (req, res, next) => {
+    const entry = await dlq.getEntry(req.params.id).catch((err) => {
+      next(err);
+      return null;
+    });
+    if (entry === null) return;
     if (!entry) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;
@@ -376,17 +383,25 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   // On failure the entry is retained for further manual retry; a new DLQ
   // entry may be created by deliver() for the re-attempt.
   router.post("/admin/dlq/:id/replay", async (req, res, next) => {
-    const entry = dlq.getEntry(req.params.id);
+    const entry = await dlq.getEntry(req.params.id).catch((err) => {
+      next(err);
+      return null;
+    });
+    if (entry === null) return;
     if (!entry) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;
     }
 
-    dlq.markReplayAttempt(req.params.id);
+    if (!entry.merchantAddress) {
+      next(new ApiError("UNSIGNABLE", "DLQ entry has no merchant address and cannot be signed", 409));
+      return;
+    }
 
     try {
-      await deliver(entry.url, entry.payload);
-      dlq.remove(req.params.id);
+      await dlq.markReplayAttempt(req.params.id);
+      await deliver(entry.merchantAddress, entry.url, entry.payload);
+      await dlq.remove(req.params.id);
       logRequest(req, "DLQ entry replayed", { id: req.params.id });
       res
         .status(200)
@@ -398,8 +413,9 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   });
 
   // DELETE /admin/dlq/:id — discard a DLQ entry without replaying
-  router.delete("/admin/dlq/:id", (req, res, next) => {
-    const removed = dlq.remove(req.params.id);
+  router.delete("/admin/dlq/:id", async (req, res, next) => {
+    const removed = await dlq.remove(req.params.id).catch(next);
+    if (removed === undefined) return;
     if (!removed) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;

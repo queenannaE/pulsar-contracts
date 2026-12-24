@@ -26,6 +26,8 @@ mod prop_tests;
 mod payer_payment_history_tests;
 #[cfg(test)]
 mod feature_flag_tests;
+#[cfg(test)]
+mod signature_tamper_tests;
 
 use alloc::vec::Vec as RustVec;
 use soroban_sdk::{
@@ -45,6 +47,14 @@ use types::{
 /// `list_subscriptions_by_merchant` cannot scan an unbounded list and exceed
 /// Soroban CPU/memory limits.
 pub const MAX_SUBSCRIPTIONS_PER_MERCHANT: u32 = 10_000;
+
+/// Minimum allowed value for the default multisig expiry, in seconds (SC-060).
+///
+/// `set_default_multisig_expiry` rejects any value below this threshold with
+/// [`PaymentError::InvalidInput`]. A value of `0` (or anything below 60
+/// seconds) would cause every multisig payment to expire immediately after
+/// initiation, rendering the feature unusable.
+pub const MIN_MULTISIG_EXPIRY: u64 = 60;
 
 #[contract]
 pub struct PaymentContract;
@@ -305,6 +315,48 @@ impl PaymentContract {
     pub fn get_version(env: Env) -> u32 {
         storage::bump_instance_ttl(&env);
         storage::get_contract_version(&env)
+    }
+
+    /// Set the default expiry (in seconds) applied to newly initiated multisig
+    /// payments. Admin only.
+    ///
+    /// The expiry must be at least [`MIN_MULTISIG_EXPIRY`] (60 seconds). A value
+    /// of `0` — or anything below the minimum — would cause every multisig
+    /// payment to expire immediately after initiation, making the feature
+    /// unusable (SC-060).
+    ///
+    /// # Parameters
+    /// - `admin` — Admin address; must be authenticated and satisfy the admin check.
+    /// - `expiry` — Default multisig expiry in seconds; must be
+    ///   `>= MIN_MULTISIG_EXPIRY`.
+    ///
+    /// # Errors
+    /// - [`PaymentError::Unauthorized`] if `admin` is not an admin.
+    /// - [`PaymentError::InvalidInput`] if `expiry < MIN_MULTISIG_EXPIRY`
+    ///   (including `expiry == 0`).
+    pub fn set_default_multisig_expiry(
+        env: Env,
+        admin: Address,
+        expiry: u64,
+    ) -> Result<(), PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        helper::require_admin(&env, &admin)?;
+        if expiry < MIN_MULTISIG_EXPIRY {
+            return Err(PaymentError::InvalidInput);
+        }
+        storage::set_default_multisig_expiry(&env, expiry);
+        env.events().publish(
+            (String::from_str(&env, "default_multisig_expiry_set"),),
+            expiry,
+        );
+        Ok(())
+    }
+
+    /// Return the currently configured default multisig expiry, in seconds.
+    pub fn get_default_multisig_expiry(env: Env) -> u64 {
+        storage::bump_instance_ttl(&env);
+        storage::get_default_multisig_expiry(&env)
     }
 
     /// Set the refund window and grace buffer used by `initiate_refund`. Admin only.
@@ -577,6 +629,16 @@ impl PaymentContract {
     /// When disabled (default), any address may register freely. Enable this
     /// mode on mainnet deployments where open registration is not desired.
     ///
+    /// # Whitelist enforcement model (SC-065)
+    /// The whitelist is a **registration-time gate only**. Removing an address
+    /// from the whitelist (via [`Self::revoke_merchant_registration`]) does
+    /// **not** deactivate an already-registered merchant: the merchant keeps
+    /// `active == true` and can continue to receive payments. To retroactively
+    /// block a registered merchant, either call [`Self::deactivate_merchant`]
+    /// or enable the `enforce_whitelist_on_payment` mode (see
+    /// [`Self::set_enforce_whitelist_on_payment`]), which additionally requires
+    /// the merchant to still be whitelisted at payment time.
+    ///
     /// # Parameters
     /// - `admins` — Admin addresses satisfying the multi-sig threshold.
     /// - `enabled` — `true` to require pre-approval; `false` for open registration.
@@ -592,6 +654,49 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         helper::require_multi_admin(&env, admins)?;
         storage::set_whitelist_enabled(&env, enabled);
+        Ok(())
+    }
+
+    /// Enable or disable the `enforce_whitelist_on_payment` mode (SC-065).
+    ///
+    /// When enabled, payment entry points (`process_payment_with_signature`,
+    /// `process_batch_payments`, and the multi-sig / subscription payment
+    /// paths) require the merchant to still be on the whitelist at payment
+    /// time, not merely at registration time. This closes the gap where a
+    /// merchant could register while whitelisted and then have their
+    /// whitelist entry removed without losing the ability to accept payments.
+    ///
+    /// When disabled (default), the whitelist is only checked during
+    /// `register_merchant`; removing an address from the whitelist does not
+    /// affect existing registered merchants (use `deactivate_merchant` for
+    /// that).
+    ///
+    /// This is a thin wrapper around the `enforce_whitelist_on_payment`
+    /// feature flag (see [`Self::set_feature_flag`]).
+    ///
+    /// # Parameters
+    /// - `admins` — Admin addresses satisfying the multi-sig threshold.
+    /// - `enabled` — `true` to require whitelist membership at payment time.
+    ///
+    /// # Errors
+    /// - [`PaymentError::Unauthorized`] if the admin multi-sig check fails.
+    pub fn set_enforce_whitelist_on_payment(
+        env: Env,
+        admins: Vec<Address>,
+        enabled: bool,
+    ) -> Result<(), PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        helper::require_multi_admin(&env, admins)?;
+        storage::set_feature_flag(
+            &env,
+            &String::from_str(&env, "enforce_whitelist_on_payment"),
+            enabled,
+        );
+        env.events().publish(
+            (String::from_str(&env, "enforce_whitelist_on_payment_set"),),
+            enabled,
+        );
         Ok(())
     }
 
@@ -616,6 +721,37 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         helper::require_multi_admin(&env, admins)?;
         storage::set_whitelisted(&env, &merchant_address, true);
+        Ok(())
+    }
+
+    /// Remove a merchant address from the registration whitelist (SC-065).
+    ///
+    /// **This does not deactivate an already-registered merchant.** The
+    /// merchant remains `active` and can continue to receive payments unless
+    /// either [`Self::deactivate_merchant`] is called or the
+    /// `enforce_whitelist_on_payment` mode is enabled (in which case payments
+    /// to this merchant will be rejected with [`PaymentError::Unauthorized`]
+    /// until they are re-approved).
+    ///
+    /// # Parameters
+    /// - `admins` — Admin addresses satisfying the multi-sig threshold.
+    /// - `merchant_address` — Address to remove from the whitelist.
+    ///
+    /// # Errors
+    /// - [`PaymentError::Unauthorized`] if the admin multi-sig check fails.
+    pub fn revoke_merchant_registration(
+        env: Env,
+        admins: Vec<Address>,
+        merchant_address: Address,
+    ) -> Result<(), PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        helper::require_multi_admin(&env, admins)?;
+        storage::set_whitelisted(&env, &merchant_address, false);
+        env.events().publish(
+            (String::from_str(&env, "merchant_whitelist_revoked"),),
+            merchant_address,
+        );
         Ok(())
     }
 
@@ -665,6 +801,8 @@ impl PaymentContract {
     ///   `process_subscription_payment`.
     /// - `token_allowlist_enforced` — gates token allowlist enforcement in
     ///   payment, batch, multi-sig, and subscription paths.
+    /// - `enforce_whitelist_on_payment` — when enabled, requires the merchant
+    ///   to still be whitelisted at payment time (SC-065).
     ///
     /// # Parameters
     /// - `admins` — Admin addresses satisfying the multi-sig threshold.
@@ -806,6 +944,12 @@ impl PaymentContract {
     ///
     /// Can be called by the merchant themselves or by the admin multi-sig.
     ///
+    /// # Stats policy (SC-069)
+    /// Deactivation applies the soft-delete policy documented in the ADR
+    /// (see `docs/adr/`): `MerchantStats` are preserved for auditability but
+    /// are no longer TTL-extended once the merchant is inactive, so they
+    /// expire naturally and do not cause unbounded storage growth.
+    ///
     /// # Parameters
     /// - `caller` — The address initiating the deactivation; must be authenticated.
     ///   If `admin_authorizers` is `None`, `caller` must equal `merchant_address`.
@@ -842,6 +986,10 @@ impl PaymentContract {
 
     /// Deactivate the caller's own merchant account (MISC-035).
     ///
+    /// Applies the SC-069 soft-delete stats policy: `MerchantStats` are kept
+    /// but no longer TTL-extended while the merchant is inactive (see the ADR
+    /// in `docs/adr/`).
+    ///
     /// Self-service offboarding: a merchant can close their account without
     /// waiting for an admin to act. The merchant must authenticate the call
     /// and can only deactivate their own account — the address passed as
@@ -853,6 +1001,11 @@ impl PaymentContract {
     /// `Active` subscription belonging to the merchant. Cancelled
     /// subscriptions can no longer be charged. Existing payment history and
     /// refunds are preserved.
+    ///
+    /// # Stats policy (SC-069)
+    /// Applies the soft-delete policy documented in the ADR (see
+    /// `docs/adr/`): `MerchantStats` are retained but no longer TTL-extended
+    /// while the merchant is inactive, allowing them to expire naturally.
     ///
     /// # Parameters
     /// - `merchant_address` — The merchant deactivating their own account;
@@ -911,14 +1064,16 @@ impl PaymentContract {
         }
         merchant.active = true;
         storage::save_merchant(&env, &merchant);
-        // ── Stats policy on reactivation (SC-044) ────────────────────────────
+        // ── Stats policy on reactivation (SC-044 / SC-069) ───────────────────
         // Decision: PRESERVE historical `MerchantStats` across deactivation
         // periods and record an activation-period marker instead of resetting.
         // Resetting would destroy auditable history and break refunds/reports
         // that reference payments made before deactivation. Instead we stamp
         // `stats_period_start` with the reactivation timestamp so integrators
         // can compute per-activation-period stats by filtering on `paid_at`.
-        // See docs/adr/ for the full ADR entry.
+        // Under the SC-069 soft-delete policy, inactive merchants' stats are
+        // not TTL-extended; reactivation resumes TTL extension by saving them
+        // again here. See docs/adr/ for the full ADR entry.
         let mut stats = storage::get_merchant_stats(&env, &merchant_address);
         stats.stats_period_start = env.ledger().timestamp();
         storage::save_merchant_stats(&env, &stats);
@@ -943,6 +1098,35 @@ impl PaymentContract {
     pub fn get_merchant(env: Env, merchant_address: Address) -> Result<Merchant, PaymentError> {
         storage::bump_instance_ttl(&env);
         storage::get_merchant(&env, &merchant_address).ok_or(PaymentError::MerchantNotFound)
+    }
+
+    /// Retrieve an archived payment record by its order ID (SC-070).
+    ///
+    /// Archived records are written by `archive_payment_record` under
+    /// `DataKey::ArchivedPayment(order_id)`. This query exposes them to
+    /// integrators with the same access control as `get_payment_by_id`:
+    /// the admin, the merchant, or the payer of the record may read it.
+    ///
+    /// # Parameters
+    /// - `caller` — The address requesting the record; must be authenticated.
+    /// - `order_id` — The order ID of the archived payment.
+    ///
+    /// # Returns
+    /// The archived [`PaymentRecord`] if found and the caller is authorised.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no archived record exists for
+    ///   `order_id`.
+    /// - [`PaymentError::Unauthorized`] if `caller` is neither the admin, the
+    ///   merchant, nor the payer of the record.
+    pub fn get_archived_payment(
+        env: Env,
+        caller: Address,
+        order_id: Bytes,
+    ) -> Result<PaymentRecord, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        caller.require_auth();
+        archival::get_archived_payment(&env, &caller, &order_id)
     }
 
     /// Update mutable profile fields of an existing merchant.
@@ -1058,6 +1242,8 @@ impl PaymentContract {
             return Err(PaymentError::InvalidInput);
         }
         helper::validate_amount(order.amount)?;
+        // SC-075: reject the zero address before any token client call
+        helper::validate_token_address(&env, &order.token)?;
         helper::validate_order_id(&order.order_id)?;
         helper::validate_description(&order.description)?;
         helper::validate_metadata(&order.metadata)?;
@@ -1079,6 +1265,12 @@ impl PaymentContract {
             .ok_or(PaymentError::MerchantNotFound)?;
         if !merchant.active {
             return Err(PaymentError::MerchantInactive);
+        }
+        // SC-065: optional payment-time whitelist enforcement
+        if storage::get_feature_flag(&env, &String::from_str(&env, "enforce_whitelist_on_payment"))
+            && !storage::is_whitelisted(&env, &order.merchant_address)
+        {
+            return Err(PaymentError::Unauthorized);
         }
         // MISC-047: enforce optional per-payer daily spend limit before recording.
         let today = now / 86_400;
@@ -1118,6 +1310,9 @@ impl PaymentContract {
         storage::push_payer_payment_id(&env, &payer, &order.order_id);
         storage::push_global_payment_id(&env, &order.order_id);
         storage::increment_payment_stats(&env, order.amount)?;
+        // SC-059: `increment_payment_stats` performs the `GlobalStats.total_volume`
+        // update using `checked_add` and propagates `PaymentError::ArithmeticError`
+        // on overflow, so the `?` above aborts the whole payment atomically.
         storage::add_payer_spend(&env, &payer, &order.token, today, order.amount)?;
 
         // ── Re-entrancy model (SC-011) ───────────────────────────────────────
@@ -1153,6 +1348,36 @@ impl PaymentContract {
             (order.order_id, payer, order.merchant_address, order.amount),
         );
         Ok(())
+    }
+
+    /// Return the full record of a refund.
+    ///
+    /// Restricted to the payer or merchant of the refunded payment, or an admin.
+    ///
+    /// # Errors
+    /// - [`PaymentError::RefundNotFound`] if no refund exists for `refund_id`.
+    /// - [`PaymentError::PaymentNotFound`] if the refunded payment no longer exists.
+    /// - [`PaymentError::Unauthorized`] if `caller` is not the payer, merchant,
+    ///   or an admin.
+    pub fn get_refund(
+        env: Env,
+        caller: Address,
+        refund_id: Bytes,
+    ) -> Result<types::RefundRecord, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        caller.require_auth();
+        let refund = storage::get_refund(&env, &refund_id).ok_or(PaymentError::RefundNotFound)?;
+        let payment =
+            storage::get_payment(&env, &refund.order_id).ok_or(PaymentError::PaymentNotFound)?;
+        let is_admin = if let Some(config) = storage::get_admin_config(&env) {
+            config.admins.contains(&caller)
+        } else {
+            storage::get_admin(&env).map_or(false, |admin| admin == caller)
+        };
+        if caller != payment.payer && caller != payment.merchant_address && !is_admin {
+            return Err(PaymentError::Unauthorized);
+        }
+        Ok(refund)
     }
 
     /// Process multiple payments from the same payer in a single contract
