@@ -116,6 +116,17 @@ jobs:
         run: cargo test --all-features --locked
         working-directory: contracts/payment-processing-contract
 
+  # MISC-068: keep frontend/.env.example, the README table and the source in sync.
+  frontend-env-docs:
+    name: Frontend env docs in sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/check-frontend-env-docs.mjs
+
   # DO-031: Run the Node.js / TypeScript package test suites. This job runs in
   # parallel with the Rust `test` job (no `needs` dependency) and fails if any
   # package's test suite fails (no continue-on-error).

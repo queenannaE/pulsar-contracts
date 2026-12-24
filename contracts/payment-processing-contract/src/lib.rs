@@ -21,6 +21,8 @@ mod types;
 #[cfg(test)]
 mod repro_tests;
 #[cfg(test)]
+mod payment_receipt_tests;
+#[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
 mod payer_payment_history_tests;
@@ -1300,21 +1302,78 @@ impl PaymentContract {
         Ok(())
     }
 
-    /// Process multiple payments from the same payer in a single contract
-    /// invocation (MISC-011), avoiding the fee/latency overhead of one
-    /// transaction per payment (e.g. a marketplace collecting several
-    /// merchant payouts at once).
+    // ── Payment queries ───────────────────────────────────────────────────────
+
+    /// Retrieve a single payment record by its order ID.
     ///
-    /// Unlike [`Self::process_payment_with_signature`], batch orders are not
-    /// individually signature-verified by a merchant key; the payer alone
-    /// authorises the whole batch via `require_auth`. Signature-verified
-    /// payments should still use `process_payment_with_signature` one at a
-    /// time.
+    /// Only the payer, the merchant, or an admin may view a payment record.
     ///
-    /// # Atomicity
-    /// All orders in `orders` succeed or the entire call fails and every
-    /// state change (payment records, indexes, stats, and token transfers)
-    /// is rolled back. This holds because `process_batch_payments` is a
-    /// single contract entry point: returning `Err` for any order aborts
-    /// the whole host invocation, and the Soroban host reverts all ledger
-    /// writes performed during a failed invocation
+    /// # Parameters
+    /// - `caller` — The address requesting the record; must be authenticated.
+    /// - `order_id` — The unique order identifier.
+    ///
+    /// # Returns
+    /// The [`PaymentRecord`] if found and the caller is authorised.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no payment exists for `order_id`.
+    /// - [`PaymentError::Unauthorized`] if `caller` is not the payer, merchant,
+    ///   or an admin.
+    pub fn get_payment_by_id(
+        env: Env,
+        caller: Address,
+        order_id: Bytes,
+    ) -> Result<PaymentRecord, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        caller.require_auth();
+        let record = storage::get_payment(&env, &order_id).ok_or(PaymentError::PaymentNotFound)?;
+        let is_admin = if let Some(config) = storage::get_admin_config(&env) {
+            config.admins.contains(&caller)
+        } else if let Some(admin) = storage::get_admin(&env) {
+            admin == caller
+        } else {
+            false
+        };
+        if caller != record.payer && caller != record.merchant_address && !is_admin {
+            return Err(PaymentError::Unauthorized);
+        }
+        Ok(record)
+    }
+
+    /// Return the on-chain data needed to render a payment receipt
+    /// (see docs/RECEIPT_FORMAT.md for the full field list and the format
+    /// an off-chain service should use to turn this into a PDF).
+    ///
+    /// Access control mirrors [`Self::get_payment_by_id`]: only the payer,
+    /// the merchant, or an admin may request a receipt for a payment.
+    ///
+    /// # Parameters
+    /// - `caller` — The address requesting the receipt; must be authenticated.
+    /// - `order_id` — The unique order identifier.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no payment exists for `order_id`.
+    /// - [`PaymentError::MerchantNotFound`] if the merchant record referenced
+    ///   by the payment is missing (should not happen in practice).
+    /// - [`PaymentError::Unauthorized`] if `caller` is not the payer, merchant,
+    ///   or an admin.
+    pub fn get_payment_receipt(
+        env: Env,
+        caller: Address,
+        order_id: Bytes,
+    ) -> Result<PaymentReceipt, PaymentError> {
+        let record = Self::get_payment_by_id(env.clone(), caller, order_id)?;
+        let merchant = storage::get_merchant(&env, &record.merchant_address)
+            .ok_or(PaymentError::MerchantNotFound)?;
+        Ok(PaymentReceipt {
+            order_id: record.order_id,
+            amount: record.amount,
+            token: record.token,
+            merchant_address: record.merchant_address,
+            merchant_name: merchant.name,
+            payer: record.payer,
+            status: record.status,
+            paid_at: record.paid_at,
+        })
+    }
+}
