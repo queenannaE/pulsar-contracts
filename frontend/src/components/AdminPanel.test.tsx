@@ -194,3 +194,56 @@ describe('AdminPanel - merchant deactivation confirmation', () => {
     });
   });
 });
+
+describe('AdminPanel - URL-driven tab selection', () => {
+  const mockFetchStats = jest.fn().mockResolvedValue({
+    totalMerchants: 0,
+    activeMerchants: 0,
+    totalPayments: 0,
+    totalVolume: '0',
+  });
+
+  const mockFetchMerchants = jest.fn().mockResolvedValue([]);
+  const mockDeactivateMerchant = jest.fn().mockResolvedValue(undefined);
+  const mockTriggerCleanup = jest.fn().mockResolvedValue(undefined);
+
+  const renderPanel = () =>
+    render(
+      <AdminPanel
+        adminAddress="GADMIN1234567890"
+        fetchStats={mockFetchStats}
+        fetchMerchants={mockFetchMerchants}
+        deactivateMerchant={mockDeactivateMerchant}
+        triggerCleanup={mockTriggerCleanup}
+      />
+    );
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('reads the initial tab from the URL query param on mount', () => {
+    window.history.replaceState({}, '', '/?tab=merchants');
+    renderPanel();
+
+    const merchantsTab = screen.getByRole('button', { name: /merchants/i });
+    expect(merchantsTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('button', { name: /load merchants/i })).toBeInTheDocument();
+  });
+
+  it('updates the URL query param when the tab changes', () => {
+    window.history.replaceState({}, '', '/?tab=stats');
+    renderPanel();
+
+    const merchantsTab = screen.getByRole('button', { name: /merchants/i });
+    fireEvent.click(merchantsTab);
+
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('merchants');
+
+    const logTab = screen.getByRole('button', { name: /log/i });
+    fireEvent.click(logTab);
+
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('log');
+  });
+});
