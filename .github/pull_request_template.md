@@ -1,6 +1,9 @@
 ## Summary
 
-<!-- Describe what this PR does and why. -->
+<!-- Describe what this PR does and why.
+     PR title format: <type>(<scope>): <summary> (#<issue>)
+     e.g. feat(dashboard): sortable payment history (#473)
+     Branch name: feat/473-payment-history-sorting (see CONTRIBUTING.md#branch-naming) -->
 
 ## Changes
 
@@ -36,4 +39,6 @@
 
 ## Related Issues
 
-<!-- e.g. Closes #123 -->
+<!-- One line per issue, e.g.
+Closes #123
+Closes #124 -->

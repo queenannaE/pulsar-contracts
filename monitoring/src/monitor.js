@@ -19,6 +19,7 @@ const { Horizon } = require("@stellar/stellar-sdk");
 const config = require("./config");
 const { Metrics } = require("./metrics");
 const { alert } = require("./alerts");
+const { redact } = require("./redact");
 
 // ── Log redaction helpers ──────────────────────────────────────────────────
 
@@ -181,7 +182,7 @@ async function handleEventInner(event) {
         await alert(
           "large_payment",
           `Large payment detected: ${amount.toString()} units`,
-          { amount: amount.toString(), event_id: event.id }
+          redact({ amount: amount.toString(), event_id: event.id })
         );
       }
       break;
@@ -299,14 +300,14 @@ async function poll() {
     }
 
     if (records.length > 0) {
-      console.log(`[monitor] Processed ${records.length} event(s). cursor=${cursor}`);
+      console.log(redact(`[monitor] Processed ${records.length} event(s). cursor=${cursor}`));
     }
 
     await checkAnomalies();
   } catch (err) {
     // Record the failed poll as a transaction error.
     metrics.recordTransaction(false);
-    console.error("[monitor] Poll error:", err.message);
+    console.error("[monitor] Poll error:", redact(err.message));
   }
 
   scheduleNextPoll();

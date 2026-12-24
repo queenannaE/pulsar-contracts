@@ -8,7 +8,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 1. Fork the repository and clone your fork.
 2. Install prerequisites (see README).
-3. Create a feature branch: `git checkout -b feat/your-feature`.
+3. Create a branch following the [branch naming convention](#branch-naming): `git checkout -b feat/123-short-description`.
 4. Make your changes, add tests, and ensure everything passes.
 5. Open a pull request against `main`.
 
@@ -422,3 +422,25 @@ any role change, suspected compromise, or offboarding event.
 ## License
 
 By contributing you agree that your contributions will be licensed under the [MIT License](LICENSE).
+
+## Branch Naming
+
+Every branch must reference the issue it implements so commits can be traced
+back to their requirement. A CI check (`.github/workflows/branch-name.yml`)
+rejects pull requests from non-conforming branches.
+
+| Prefix | Format | Example |
+|---|---|---|
+| Feature | `feat/<issue-number>-short-description` | `feat/473-payment-history-sorting` |
+| Bug fix | `fix/<issue-number>-short-description` | `fix/474-redact-payer-logs` |
+| Docs / refactor / test / perf / ci | `<type>/<issue-number>-short-description` | `docs/475-branch-naming` |
+| Chore (no issue required) | `chore/short-description` | `chore/bump-deps` |
+
+Rules: lowercase, words separated by hyphens, no spaces. `dependabot/*` and
+`release/vX.Y.Z` branches are exempt.
+
+### PR title format
+
+Use `<type>(<scope>): <summary> (#<issue>)`, e.g.
+`fix(monitoring): redact payer addresses in logs (#474)`. The PR body must
+contain `Closes #<issue>` for each issue it resolves.
