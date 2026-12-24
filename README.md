@@ -23,6 +23,7 @@ coordinated disclosure, and the current [rewards and recognition policy](SECURIT
 | [Contract ABI (JSON)](docs/contract-abi.json) | Machine-readable ABI for tooling and code generation |
 | [Idempotency Guide](docs/IDEMPOTENCY_GUIDE.md) | Handling network retries and `PaymentAlreadyExists` safely |
 | [Subscription Guide](docs/SUBSCRIPTION_GUIDE.md) | Recurring-payment lifecycle and the off-chain scheduler requirements |
+| [Checkout Widget Guide](docs/CHECKOUT_WIDGET_GUIDE.md) | Step-by-step tutorial for merchants integrating the checkout widget (install SDK, embed in React, handle `onSuccess`, verify payment on-chain) |
 | [Governance](docs/GOVERNANCE.md) | Process for proposing, reviewing, and approving contract parameter changes |
 | [Privacy & GDPR Considerations](docs/PRIVACY.md) | On-chain personal data, controller/processor roles, legal basis, data subject rights, and integrator recommendations |
 

@@ -1,0 +1,125 @@
+name: Weekly Backlog Report
+
+on:
+  schedule:
+    # Every Monday at 08:00 UTC
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: read
+  contents: read
+
+jobs:
+  backlog-report:
+    name: Weekly Backlog Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate backlog summary
+        id: summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            async function countIssues(label) {
+              const { data } = await github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: 'open',
+                labels: label,
+                per_page: 100,
+              });
+              // listForRepo includes pull requests; exclude them from issue counts
+              return data.filter((item) => !item.pull_request).length;
+            }
+
+            const openBugs = await countIssues('bug');
+            const openSecurity = await countIssues('security');
+
+            // Open PRs awaiting review: open PRs with no approving review
+            // or explicitly labelled needs-review.
+            const { data: openPrs } = await github.rest.pulls.list({
+              owner,
+              repo,
+              state: 'open',
+              per_page: 100,
+            });
+
+            let awaitingReview = 0;
+            for (const pr of openPrs) {
+              const labels = (pr.labels || []).map((l) => l.name.toLowerCase());
+              if (labels.includes('needs-review')) {
+                awaitingReview += 1;
+                continue;
+              }
+              const { data: reviews } = await github.rest.pulls.listReviews({
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const hasApproval = reviews.some((r) => r.state === 'APPROVED');
+              if (!hasApproval) {
+                awaitingReview += 1;
+              }
+            }
+
+            const date = new Date().toISOString().slice(0, 10);
+            const summary = [
+              `## Weekly Backlog Report (${date})`,
+              '',
+              '| Metric | Count |',
+              '| --- | --- |',
+              `| Open bugs | ${openBugs} |`,
+              `| Open security issues | ${openSecurity} |`,
+              `| PRs awaiting review | ${awaitingReview} |`,
+              '',
+              `_Generated automatically by the weekly backlog report workflow._`,
+            ].join('\n');
+
+            core.setOutput('summary', summary);
+            core.setOutput('open_bugs', String(openBugs));
+            core.setOutput('open_security', String(openSecurity));
+            core.setOutput('awaiting_review', String(awaitingReview));
+
+            await core.summary.addRaw(summary).write();
+
+      - name: Post summary to Slack
+        if: ${{ env.SLACK_WEBHOOK_URL != '' }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SUMMARY: ${{ steps.summary.outputs.summary }}
+        run: |
+          payload=$(jq -n --arg text "$SUMMARY" '{text: $text}')
+          curl -sS -X POST -H 'Content-Type: application/json' \
+            --data "$payload" "$SLACK_WEBHOOK_URL"
+
+      - name: Comment summary on tracking issue
+        if: ${{ vars.TRACKING_ISSUE_NUMBER != '' }}
+        uses: actions/github-script@v7
+        env:
+          TRACKING_ISSUE_NUMBER: ${{ vars.TRACKING_ISSUE_NUMBER }}
+          SUMMARY: ${{ steps.summary.outputs.summary }}
+        with:
+          script: |
+            const issueNumber = Number(process.env.TRACKING_ISSUE_NUMBER);
+            if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+              core.warning(`Invalid TRACKING_ISSUE_NUMBER: ${process.env.TRACKING_ISSUE_NUMBER}`);
+              return;
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: process.env.SUMMARY,
+            });
+
+      - name: Warn when no destination is configured
+        if: ${{ env.SLACK_WEBHOOK_URL == '' && vars.TRACKING_ISSUE_NUMBER == '' }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          echo "::warning::Neither SLACK_WEBHOOK_URL secret nor TRACKING_ISSUE_NUMBER variable is configured; summary was only written to the workflow step summary."

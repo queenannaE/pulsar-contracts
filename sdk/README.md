@@ -342,6 +342,7 @@ npm publish --access public
 
 ## Further reading
 
+- [Checkout Widget Guide](../docs/CHECKOUT_WIDGET_GUIDE.md) — step-by-step tutorial for embedding the `CheckoutWidget` in a React app and verifying payments on-chain
 - [API Reference](../docs/api-reference.md) — full contract function signatures and types
 - [Idempotency Guide](../docs/IDEMPOTENCY_GUIDE.md) — handling network retries safely
 - [Contract README](../README.md) — deployment, testing, and CLI usage

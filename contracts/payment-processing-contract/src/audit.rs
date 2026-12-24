@@ -106,6 +106,32 @@ pub fn create_audit_log(
     Ok(entry)
 }
 
+/// Record an unauthorised access attempt against a record.
+///
+/// Used by read paths (e.g. `get_payment_by_id`) that intentionally return
+/// `PaymentError::PaymentNotFound` to unauthorised callers so that payment
+/// existence is not leaked. The audit entry preserves the attempt for
+/// compliance/forensics without changing the caller-visible error.
+pub fn record_unauthorized_access(
+    env: &Env,
+    log_id: Bytes,
+    user: Address,
+    record_type: String,
+    record_id: Bytes,
+    config: &AuditConfig,
+) -> Result<AuditLogEntry, PaymentError> {
+    create_audit_log(
+        env,
+        log_id,
+        user,
+        String::from_str(env, operations::PAYMENT_ACCESS_DENIED),
+        record_type,
+        record_id,
+        String::from_str(env, "unauthorized access attempt"),
+        config,
+    )
+}
+
 /// Check if an audit log entry has exceeded retention period
 pub fn has_exceeded_retention(
     entry: &AuditLogEntry,
@@ -121,6 +147,7 @@ pub mod operations {
     pub const PAYMENT_CREATED: &str = "payment.created";
     pub const PAYMENT_COMPLETED: &str = "payment.completed";
     pub const PAYMENT_FAILED: &str = "payment.failed";
+    pub const PAYMENT_ACCESS_DENIED: &str = "payment.access_denied";
     pub const REFUND_INITIATED: &str = "refund.initiated";
     pub const REFUND_APPROVED: &str = "refund.approved";
     pub const REFUND_REJECTED: &str = "refund.rejected";
@@ -170,5 +197,10 @@ mod tests {
 
         assert!(!has_exceeded_retention(&entry, current_time_before, &config));
         assert!(has_exceeded_retention(&entry, current_time_after, &config));
+    }
+
+    #[test]
+    fn test_payment_access_denied_operation_constant() {
+        assert_eq!(operations::PAYMENT_ACCESS_DENIED, "payment.access_denied");
     }
 }

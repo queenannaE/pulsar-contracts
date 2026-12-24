@@ -1300,6 +1300,44 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Retrieve a payment record by its order ID.
+    ///
+    /// # Parameters
+    /// - `payment_id` — The order ID of the payment to look up.
+    /// - `caller` — The address requesting the record; must be authenticated.
+    ///
+    /// # Returns
+    /// The [`PaymentRecord`] if it exists and `caller` is either the payer or
+    /// the merchant of the payment.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no payment exists with
+    ///   `payment_id`, **or** if `caller` is neither the payment's payer nor
+    ///   its merchant. Both cases deliberately return the same error (SC-064)
+    ///   so that unauthorised callers cannot probe the existence of payments
+    ///   by observing the difference between `Unauthorized` and
+    ///   `PaymentNotFound`.
+    pub fn get_payment_by_id(
+        env: Env,
+        payment_id: String,
+        caller: Address,
+    ) -> Result<PaymentRecord, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        caller.require_auth();
+        let record = storage::get_payment(&env, &payment_id)
+            .ok_or(PaymentError::PaymentNotFound)?;
+        if caller != record.payer && caller != record.merchant_address {
+            // SC-064: emit an audit event for the denied attempt, then return
+            // the same error as a missing payment to hide its existence.
+            env.events().publish(
+                (String::from_str(&env, "unauthorized_payment_access"),),
+                (payment_id, caller),
+            );
+            return Err(PaymentError::PaymentNotFound);
+        }
+        Ok(record)
+    }
+
     /// Process multiple payments from the same payer in a single contract
     /// invocation (MISC-011), avoiding the fee/latency overhead of one
     /// transaction per payment (e.g. a marketplace collecting several

@@ -508,7 +508,20 @@ Each `BatchPaymentResult`:
 
 Accessible by the payer, merchant, or admin.
 
-**Errors**: `Unauthorized`, `PaymentNotFound`
+**Errors**: `PaymentNotFound`
+
+> **Unified error response (SC-064 / #412)**: `get_payment_by_id` returns
+> `PaymentNotFound` both when `order_id` does not exist **and** when `caller`
+> is neither the payer, the merchant, nor the admin. `Unauthorized` is **no
+> longer returned** by this function.
+>
+> This is intentional: returning a distinct `Unauthorized` error for existing
+> payments would let an attacker probe for the existence of arbitrary payment
+> IDs (an `Unauthorized` response confirms the payment exists, while
+> `PaymentNotFound` confirms it does not). Unauthorised callers therefore
+> receive the same response as for a non-existent payment, and clients must
+> not rely on distinguishing the two cases. Unauthorised access attempts are
+> recorded via the `unauthorized_access` audit event (see [Events](#events)).
 
 ---
 
@@ -872,6 +885,20 @@ Emitted by `upgrade`.
 
 ---
 
+### `unauthorized_access`
+
+Audit event emitted when a caller attempts to read a payment they are not
+authorised to access (i.e. `get_payment_by_id` is called by an address that is
+neither the payer, the merchant, nor the admin). The call itself still fails
+with `PaymentNotFound` so payment existence is not revealed to the caller.
+
+| Field      | Type      |
+|---|---|
+| `caller`   | `Address` |
+| `order_id` | `Bytes`   |
+
+---
+
 ## Error Codes
 
 | Code | Name                          | Description                                              | Idempotent? |
@@ -881,7 +908,7 @@ Emitted by `upgrade`.
 | 10   | `MerchantNotFound`            | Merchant not registered                                  | No |
 | 11   | `MerchantAlreadyRegistered`   | Duplicate merchant registration                          | No |
 | 12   | `MerchantInactive`            | Merchant is deactivated                                  | No |
-| 20   | `PaymentNotFound`             | Order ID not found                                       | No |
+| 20   | `PaymentNotFound`             | Order ID not found, or caller is not authorised to view it (see `get_payment_by_id`) | No |
 | 21   | `PaymentAlreadyExists`        | Duplicate `order_id` — treat as success on retry         | ✅ Yes |
 | 22   | `InvalidAmount`               | Amount ≤ 0                                               | No |
 | 23   | `InvalidSignature`            | ed25519 signature verification failed                    | No |

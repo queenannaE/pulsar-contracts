@@ -2368,6 +2368,95 @@ fn test_initiate_multisig_payment_success() {
     assert_eq!(record.status, PaymentStatus::Completed);
 }
 
+/// SC-063: Degenerate multisig case with exactly one required signer.
+/// The payment must not be executed before any signature is added, and must
+/// execute after a single `sign_multisig_payment` call.
+#[test]
+fn test_multisig_one_signer_happy_path() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let signer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &signer, 5000);
+
+    let order = PaymentOrder {
+        order_id: bytes(&env, "MS_ONE"),
+        merchant_address: merchant.clone(),
+        payer: signer.clone(),
+        token: token.clone(),
+        amount: 1000,
+        description: str(&env, "Single-signer multisig order"),
+        expires_at: 0,
+    };
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer.clone());
+
+    client.initiate_multisig_payment(&signer, &bytes(&env, "MS_ONE"), &order, &signers);
+
+    // Before any signature: not executed, no signatures recorded.
+    let ms_before = client.get_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+    assert_eq!(ms_before.required_signers.len(), 1);
+    assert_eq!(ms_before.signatures.len(), 0);
+    assert!(!ms_before.executed);
+    assert_eq!(
+        client.try_get_payment_by_id(&signer, &bytes(&env, "MS_ONE")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+
+    // A single signature satisfies the threshold of one.
+    client.sign_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+
+    let ms_after = client.get_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+    assert_eq!(ms_after.signatures.len(), 1);
+    if !ms_after.executed {
+        client.execute_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+    }
+
+    let record = client.get_payment_by_id(&signer, &bytes(&env, "MS_ONE"));
+    assert_eq!(record.amount, 1000);
+    assert_eq!(record.status, PaymentStatus::Completed);
+
+    // Merchant must have received the tokens.
+    let merchant_balance = soroban_sdk::token::TokenClient::new(&env, &token).balance(&merchant);
+    assert_eq!(merchant_balance, 1000);
+}
+
+/// SC-064: `get_payment_by_id` must not leak payment existence to
+/// unauthorised callers — both an existing payment and a non-existent one
+/// must return `PaymentNotFound`.
+#[test]
+fn test_get_payment_by_id_unauthorized_returns_not_found() {
+    let (env, client) = setup();
+    let (_admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+    let outsider = Address::generate(&env);
+
+    // Existing payment, unauthorised caller -> PaymentNotFound.
+    assert_eq!(
+        client.try_get_payment_by_id(&outsider, &bytes(&env, "ORDER_001")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+
+    // Non-existent payment, same outsider -> identical error.
+    assert_eq!(
+        client.try_get_payment_by_id(&outsider, &bytes(&env, "DOES_NOT_EXIST")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+
+    // The legitimate payer can still read the payment.
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.amount, 1000);
+}
+
 #[test]
 fn test_multisig_insufficient_signatures_fails() {
     let (env, client) = setup();

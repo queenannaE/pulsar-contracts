@@ -384,6 +384,47 @@ below, applying one or more labels and setting a priority.
 - Critical security issues are responded to within **4 hours**.
 - Non-critical issues aim for a response within **48 hours**.
 
+## Weekly Backlog Report
+
+Issue backlog health is reported automatically every week by the
+`.github/workflows/weekly-backlog-report.yml` workflow (issue #411).
+
+**Schedule**
+
+- Runs automatically every **Monday at 06:00 UTC** (weekly cron).
+- Can also be triggered on demand from the Actions tab via
+  `workflow_dispatch` (e.g. before a release or planning meeting).
+
+**What it reports**
+
+The workflow queries the GitHub API for the repository and summarises:
+
+- Total open issues labelled `bug`
+- Total open issues labelled `security`
+- Pull requests awaiting review (open, non-draft PRs with no approving review)
+
+**Where it posts**
+
+- **Slack** — if the `SLACK_WEBHOOK_URL` secret is configured, the summary is
+  posted to that channel.
+- **Tracking issue** — if the `TRACKING_ISSUE_NUMBER` variable is configured,
+  the summary is posted as a comment on that issue so the backlog trend is
+  visible over time.
+
+Either destination can be used alone; if neither is configured the workflow
+still runs and prints the summary to the job log.
+
+**Required configuration**
+
+| Name | Type | Purpose |
+|---|---|---|
+| `SLACK_WEBHOOK_URL` | Repository secret | Incoming Slack webhook URL for the report channel |
+| `TRACKING_ISSUE_NUMBER` | Repository variable | Issue number of the tracking issue that receives the weekly comment |
+
+Configure these under **Settings → Secrets and variables → Actions**. The
+workflow uses the built-in `GITHUB_TOKEN` for read-only API access, so no
+additional token is required.
+
 ## Security Vulnerabilities
 
 Do **not** open a public issue for security vulnerabilities. Use one of the
