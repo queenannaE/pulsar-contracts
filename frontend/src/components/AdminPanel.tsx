@@ -208,6 +208,14 @@ function AdminPanelContent({
     };
   }, [pendingDeactivation]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("tab") === tab) return;
+    url.searchParams.set("tab", tab);
+    window.history.replaceState(null, "", url.toString());
+  }, [tab]);
+
   async function loadStats() {
     await statsCall.execute(async () => {
       const data = await fetchStats();
