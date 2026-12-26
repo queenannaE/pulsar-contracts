@@ -74,7 +74,7 @@ function AdminPanelContent({
   dismissDlqEntry,
 }: AdminPanelProps) {
   const auth = useAdminAuth(adminAddress);
-  const { log, record } = useAuditLog();
+  const { log, record, exportLogAsJson } = useAuditLog();
   const statsCall = useContractCall<GlobalStats>();
   const merchantsCall = useContractCall<Merchant[]>();
   const cleanupCall = useContractCall<null>();

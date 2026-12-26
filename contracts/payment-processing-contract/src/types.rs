@@ -227,6 +227,11 @@ pub enum StatusFilter {
     FullyRefunded,
 }
 
+/// Maximum number of token addresses allowed in [`PaymentFilter::tokens`]
+/// (SC-068). Lists longer than this are rejected with
+/// `PaymentError::InvalidInput` to bound the per-record scan cost.
+pub const MAX_FILTER_TOKENS: u32 = 20;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentFilter {
@@ -236,6 +241,8 @@ pub struct PaymentFilter {
     pub amount_max: Option<i128>,
     /// Filter by one or more token contract addresses. `None` matches all tokens.
     /// An empty list also matches all tokens (treated as no filter).
+    /// Lists longer than `MAX_FILTER_TOKENS` (20) are rejected with
+    /// `PaymentError::InvalidInput`.
     pub tokens: Option<Vec<Address>>,
     pub status: StatusFilter,
 }

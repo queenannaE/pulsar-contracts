@@ -4,6 +4,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import axe from 'axe-core';
 import AdminPanel from './AdminPanel';
+import { useAuditLog } from '../hooks/useAuditLog';
 
 expect.extend(toHaveNoViolations);
 
@@ -59,6 +60,7 @@ describe('AdminPanel - merchant deactivation confirmation', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
   });
 
   it('shows a confirmation dialog before deactivation and Cancel prevents the action', async () => {
