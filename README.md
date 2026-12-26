@@ -3,7 +3,9 @@
 > Scalable, secure, and decentralized smart contracts for Soroban Stellar.
 
 [![CI](https://github.com/queenannaE/pulsar-contracts/actions/workflows/ci.yml/badge.svg)](https://github.com/queenannaE/pulsar-contracts/actions/workflows/ci.yml)
+[![Node.js Coverage](https://github.com/queenannaE/pulsar-contracts/actions/workflows/node-coverage.yml/badge.svg)](https://github.com/queenannaE/pulsar-contracts/actions/workflows/node-coverage.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+=======
 
 Pulsar is a comprehensive payment-processing smart contract for the Stellar Soroban network. It provides merchant management, payment processing with signature verification, refunds, multi-signature payments, and paginated payment history queries — all on-chain.
 
@@ -23,15 +25,42 @@ coordinated disclosure, and the current [rewards and recognition policy](SECURIT
 | [Contract ABI (JSON)](docs/contract-abi.json) | Machine-readable ABI for tooling and code generation |
 | [Idempotency Guide](docs/IDEMPOTENCY_GUIDE.md) | Handling network retries and `PaymentAlreadyExists` safely |
 | [Subscription Guide](docs/SUBSCRIPTION_GUIDE.md) | Recurring-payment lifecycle and the off-chain scheduler requirements |
+| [Payer Guide](docs/PAYER_GUIDE.md) | User guide for the payer dashboard — connecting Freighter, viewing payment history, understanding statuses, and requesting refunds |
 | [Glossary](docs/GLOSSARY.md) | Definitions of Pulsar, Stellar and Soroban terms |
 | [Governance](docs/GOVERNANCE.md) | Process for proposing, reviewing, and approving contract parameter changes |
 | [Privacy & GDPR Considerations](docs/PRIVACY.md) | On-chain personal data, controller/processor roles, legal basis, data subject rights, and integrator recommendations |
 
 ---
 
+## Merchant Integration Example
+
+A complete, minimal reference implementation lives in
+[`examples/merchant-integration/`](examples/merchant-integration/README.md). It
+shows the full merchant flow end to end:
+
+- **Order creation backend** — an Express server that builds orders and signs
+  them with the merchant keypair using the SDK's `createOrder` / `signOrder`
+  helpers.
+- **CheckoutWidget frontend** — a React app that renders `CheckoutWidget` and
+  submits the signed order for payment.
+- **Webhook handler** — a verified webhook endpoint that receives payment
+  notifications and reconciles them against stored orders.
+- **Receipt display** — a receipt view that reads the on-chain payment record
+  and shows the confirmed transaction details.
+
+The example is pre-configured to run against **Stellar testnet** using the
+provided test credentials, so you can clone it, start the servers, and complete
+a payment without any additional setup. Follow the step-by-step instructions in
+[`examples/merchant-integration/README.md`](examples/merchant-integration/README.md).
+
+---
+
 ## Table of Contents
 
 - [Overview](#overview)
+- [Web Applications](#web-applications)
+  - [Feature Parity Matrix](#feature-parity-matrix)
+  - [Migration Strategy](#migration-strategy)
 - [Prerequisites](#prerequisites)
 - [Project Structure](#project-structure)
 - [Setup](#setup)
@@ -56,6 +85,7 @@ coordinated disclosure, and the current [rewards and recognition policy](SECURIT
 - [Security and Rewards](#security-and-rewards)
 - [Privacy & GDPR](#privacy--gdpr)
 - [Security](#security)
+- [CI Monitoring](#ci-monitoring)
 - [Contributing](#contributing)
 - [Contributors](#contributors)
 - [Code of Conduct](#code-of-conduct)
@@ -324,6 +354,11 @@ stellar contract invoke \
   -- set_admin \
   --admin <ADMIN_ADDRESS>
 ```
+
+> **Reliability expectations:** Self-hosted deployments are operated by you and
+> carry no uptime commitment from the Pulsar project. For any hosted/managed
+> offering, see the [Service Level Agreement](docs/SLA.md) for uptime,
+> maintenance windows, incident response times, and data retention.
 
 ---
 

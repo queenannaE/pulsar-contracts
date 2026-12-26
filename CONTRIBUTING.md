@@ -10,7 +10,7 @@ New to Stellar or Soroban? See the [Glossary](docs/GLOSSARY.md) for the terms us
 
 1. Fork the repository and clone your fork.
 2. Install prerequisites (see README).
-3. Create a feature branch: `git checkout -b feat/your-feature`.
+3. Create a branch following the [branch naming convention](#branch-naming): `git checkout -b feat/123-short-description`.
 4. Make your changes, add tests, and ensure everything passes.
 5. Open a pull request against `main`.
 
@@ -254,6 +254,37 @@ The following jobs in `.github/workflows/ci.yml` must all pass before merging:
 - `security-audit` — `cargo audit` reports no known vulnerabilities
 - `deny` — `cargo deny check` (licence and duplicate-crate policy)
 - `coverage` — line coverage must be at or above `COVERAGE_THRESHOLD` (default 80%); fails the job otherwise
+- `accessibility` — automated `axe-core` / `@axe-core/playwright` scan of the main frontend views reports zero WCAG 2.1 AA violations
+
+### Accessibility requirement
+
+The frontend is scanned automatically for accessibility regressions using
+[`axe-core`](https://github.com/dequelabs/axe-core) via
+[`@axe-core/playwright`](https://github.com/dequelabs/axe-core-npm/tree/develop/packages/playwright).
+The scan runs in CI against the main rendered views:
+
+- `CheckoutWidget`
+- `PaymentTable`
+- `AdminPanel`
+
+The `accessibility` CI job fails (and blocks the merge) if **any** WCAG 2.1 AA
+violation is reported, and it uploads the generated accessibility report as a
+CI artifact for review.
+
+**Zero-violation requirement:** contributors must keep the accessibility scan
+at **zero WCAG 2.1 AA violations**. Before opening a PR that touches the
+frontend, run the accessibility tests locally and fix any violations they
+report:
+
+```bash
+cd frontend
+npm install
+npx playwright install --with-deps chromium
+npm run test:a11y
+```
+
+If a violation cannot be fixed in the same PR, do not merge the change — open
+an issue describing the violation and the affected view instead.
 
 ### Coverage requirement
 
@@ -391,6 +422,54 @@ for the full list of supported types.
 - Reference any related issues with `Closes #<issue>`.
 - All CI checks must pass before merging.
 
+### PR Title Convention
+
+CHANGELOG entries are drafted automatically by
+[release-drafter](https://github.com/release-drafter/release-drafter) from the
+titles of merged PRs (see `.github/workflows/release-drafter.yml` and
+`.github/release-drafter.yml`). A draft GitHub Release is regenerated on every
+merge to `main`, so the title you choose becomes the public changelog line.
+
+Titles should be short, imperative, and prefixed with the issue tag when one
+exists:
+
+```
+<ISSUE-TAG>: <short imperative summary>
+```
+
+Examples:
+
+```
+MISC-059: Automate CHANGELOG entries with release-drafter
+SEC-009: Reject zero-amount payment orders
+feat: add merchant tier storage accessors
+fix: prevent double refund on cancelled orders
+```
+
+- Use the imperative mood ("add", "fix", "remove") — not "added" or "fixes".
+- Keep the summary under ~72 characters; put details in the PR description.
+- Do not include the issue number in the title if it is already linked via
+  `Closes #<issue>` in the description.
+
+### PR Labels and Changelog Categories
+
+release-drafter groups merged PRs into [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+sections based on the labels applied to the PR. Apply **at least one**
+category label to every PR:
+
+| Label | Changelog section | Use for |
+|---|---|---|
+| `enhancement` | **Added** | New features, functions, or capabilities |
+| `changed` | **Changed** | Changes to existing behaviour, refactors, dependency bumps |
+| `bug` | **Fixed** | Bug fixes and corrections |
+| `removed` | **Removed** | Deprecated or deleted features and APIs |
+| `security` | **Security** | Vulnerability fixes and hardening |
+
+PRs without a recognised label are collected under **Other Changes** — please
+avoid this by labelling your PR before requesting review. Labels can be added
+or changed at any time before merge; the draft release notes are regenerated
+on the next merge to `main`.
+
 ### PR Size Guidance
 
 Large pull requests are hard to review and slow down the merge process. As a
@@ -421,7 +500,6 @@ a review from the code owner(s) of the changed files. If your change spans
 areas owned by different people, each of them will be requested. Keep this in
 mind when scoping PRs: a focused PR touching one area is reviewed faster than
 one that crosses many ownership boundaries.
-=======
 
 ## Reporting Issues
 
@@ -475,6 +553,47 @@ items that have been triaged. To feed the campaign, maintainers label small,
 well-scoped backlog issues `good first issue` during triage. Remove
 `help wanted` when someone is assigned.
 
+## Weekly Backlog Report
+
+Issue backlog health is reported automatically every week by the
+`.github/workflows/weekly-backlog-report.yml` workflow (issue #411).
+
+**Schedule**
+
+- Runs automatically every **Monday at 06:00 UTC** (weekly cron).
+- Can also be triggered on demand from the Actions tab via
+  `workflow_dispatch` (e.g. before a release or planning meeting).
+
+**What it reports**
+
+The workflow queries the GitHub API for the repository and summarises:
+
+- Total open issues labelled `bug`
+- Total open issues labelled `security`
+- Pull requests awaiting review (open, non-draft PRs with no approving review)
+
+**Where it posts**
+
+- **Slack** — if the `SLACK_WEBHOOK_URL` secret is configured, the summary is
+  posted to that channel.
+- **Tracking issue** — if the `TRACKING_ISSUE_NUMBER` variable is configured,
+  the summary is posted as a comment on that issue so the backlog trend is
+  visible over time.
+
+Either destination can be used alone; if neither is configured the workflow
+still runs and prints the summary to the job log.
+
+**Required configuration**
+
+| Name | Type | Purpose |
+|---|---|---|
+| `SLACK_WEBHOOK_URL` | Repository secret | Incoming Slack webhook URL for the report channel |
+| `TRACKING_ISSUE_NUMBER` | Repository variable | Issue number of the tracking issue that receives the weekly comment |
+
+Configure these under **Settings → Secrets and variables → Actions**. The
+workflow uses the built-in `GITHUB_TOKEN` for read-only API access, so no
+additional token is required.
+
 ## Security Vulnerabilities
 
 Do **not** open a public issue for security vulnerabilities. Use one of the
@@ -513,3 +632,25 @@ any role change, suspected compromise, or offboarding event.
 ## License
 
 By contributing you agree that your contributions will be licensed under the [MIT License](LICENSE).
+
+## Branch Naming
+
+Every branch must reference the issue it implements so commits can be traced
+back to their requirement. A CI check (`.github/workflows/branch-name.yml`)
+rejects pull requests from non-conforming branches.
+
+| Prefix | Format | Example |
+|---|---|---|
+| Feature | `feat/<issue-number>-short-description` | `feat/473-payment-history-sorting` |
+| Bug fix | `fix/<issue-number>-short-description` | `fix/474-redact-payer-logs` |
+| Docs / refactor / test / perf / ci | `<type>/<issue-number>-short-description` | `docs/475-branch-naming` |
+| Chore (no issue required) | `chore/short-description` | `chore/bump-deps` |
+
+Rules: lowercase, words separated by hyphens, no spaces. `dependabot/*` and
+`release/vX.Y.Z` branches are exempt.
+
+### PR title format
+
+Use `<type>(<scope>): <summary> (#<issue>)`, e.g.
+`fix(monitoring): redact payer addresses in logs (#474)`. The PR body must
+contain `Closes #<issue>` for each issue it resolves.

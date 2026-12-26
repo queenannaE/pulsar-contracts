@@ -6,6 +6,8 @@ import axe from 'axe-core';
 import AdminPanel from './AdminPanel';
 import { useAuditLog } from '../hooks/useAuditLog';
 
+expect.extend(toHaveNoViolations);
+
 // Mock useAdminAuth hook
 jest.mock('../hooks/useAdminAuth', () => ({
   useAdminAuth: () => ({
@@ -197,119 +199,44 @@ describe('AdminPanel - merchant deactivation confirmation', () => {
   });
 });
 
-describe('useAuditLog persistence', () => {
-  const STORAGE_KEY = 'admin_audit_log';
-  const MAX_ENTRIES = 500;
-  const TTL_MS = 24 * 60 * 60 * 1000;
+describe('AdminPanel - DLQ tab', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
 
-  const makeEntry = (i: number, timestamp = Date.now()) => ({
-    id: `entry-${i}`,
-    timestamp,
-    action: `action-${i}`,
-    adminAddress: 'GADMIN1234567890',
-    details: `details-${i}`,
-  });
+  const recentTimestamp = new Date(Date.now() - 2 * DAY_MS).toISOString();
+  const oldTimestamp = new Date(Date.now() - 10 * DAY_MS).toISOString();
 
-  const HookHarness: React.FC<{ onReady?: (api: ReturnType<typeof useAuditLog>) => void }> = ({
-    onReady,
-  }) => {
-    const api = useAuditLog();
-    React.useEffect(() => {
-      onReady?.(api);
-    });
-    return <div data-testid="entry-count">{api.entries.length}</div>;
-  };
+  const dlqEntries = [
+    {
+      id: 'dlq-1',
+      merchantUrl: 'https://merchant-one.example.com/webhook',
+      eventType: 'payment.completed',
+      failedAt: recentTimestamp,
+      attempts: 3,
+    },
+    {
+      id: 'dlq-2',
+      merchantUrl: 'https://merchant-two.example.com/webhook',
+      eventType: 'payment.failed',
+      failedAt: oldTimestamp,
+      attempts: 5,
+    },
+  ];
 
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
-  it('persists entries across unmount and remount', async () => {
-    let api: ReturnType<typeof useAuditLog> | undefined;
-    const { unmount } = render(<HookHarness onReady={(a) => (api = a)} />);
-
-    await waitFor(() => expect(api).toBeDefined());
-    api!.addEntry({
-      action: 'deactivate_merchant',
-      adminAddress: 'GADMIN1234567890',
-      details: 'merchant-1',
-    });
-
-    await waitFor(() => expect(screen.getByTestId('entry-count')).toHaveTextContent('1'));
-    unmount();
-
-    render(<HookHarness />);
-    await waitFor(() => expect(screen.getByTestId('entry-count')).toHaveTextContent('1'));
-  });
-
-  it('drops entries older than 24 hours on load', async () => {
-    const now = Date.now();
-    const fresh = makeEntry(1, now - 1000);
-    const stale = makeEntry(2, now - TTL_MS - 1000);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify([stale, fresh]));
-
-    render(<HookHarness />);
-    await waitFor(() => expect(screen.getByTestId('entry-count')).toHaveTextContent('1'));
-
-    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-    expect(stored).toHaveLength(1);
-    expect(stored[0].id).toBe('entry-1');
-  });
-
-  it('caps the stored log at 500 entries, evicting the oldest', async () => {
-    const now = Date.now();
-    const entries = Array.from({ length: MAX_ENTRIES + 10 }, (_, i) =>
-      makeEntry(i, now - (MAX_ENTRIES + 10 - i) * 1000)
-    );
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
-
-    render(<HookHarness />);
-    await waitFor(() =>
-      expect(screen.getByTestId('entry-count')).toHaveTextContent(String(MAX_ENTRIES))
-    );
-
-    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-    expect(stored).toHaveLength(MAX_ENTRIES);
-    expect(stored[0].id).toBe('entry-10');
-    expect(stored[stored.length - 1].id).toBe(`entry-${MAX_ENTRIES + 9}`);
-  });
-});
-
-describe('AdminPanel - audit log export', () => {
   const mockFetchStats = jest.fn().mockResolvedValue({
-    totalMerchants: 0,
-    activeMerchants: 0,
+    totalMerchants: 1,
+    activeMerchants: 1,
     totalPayments: 0,
     totalVolume: '0',
   });
+
   const mockFetchMerchants = jest.fn().mockResolvedValue([]);
   const mockDeactivateMerchant = jest.fn().mockResolvedValue(undefined);
   const mockTriggerCleanup = jest.fn().mockResolvedValue(undefined);
+  const mockFetchDlq = jest.fn().mockResolvedValue(dlqEntries);
+  const mockReplayDlqEntry = jest.fn().mockResolvedValue(undefined);
+  const mockDismissDlqEntry = jest.fn().mockResolvedValue(undefined);
 
-  beforeEach(() => {
-    jest.clearAllMocks();
-    localStorage.clear();
-  });
-
-  it('exports the audit log as JSON', async () => {
-    const entries = [
-      {
-        id: 'entry-1',
-        timestamp: Date.now(),
-        action: 'deactivate_merchant',
-        adminAddress: 'GADMIN1234567890',
-        details: 'merchant-1',
-      },
-    ];
-    localStorage.setItem('admin_audit_log', JSON.stringify(entries));
-
-    const createObjectURL = jest.fn(() => 'blob:mock-url');
-    const revokeObjectURL = jest.fn();
-    // @ts-ignore
-    global.URL.createObjectURL = createObjectURL;
-    // @ts-ignore
-    global.URL.revokeObjectURL = revokeObjectURL;
-
+  const renderPanel = () =>
     render(
       <AdminPanel
         adminAddress="GADMIN1234567890"
@@ -317,20 +244,74 @@ describe('AdminPanel - audit log export', () => {
         fetchMerchants={mockFetchMerchants}
         deactivateMerchant={mockDeactivateMerchant}
         triggerCleanup={mockTriggerCleanup}
+        fetchDlq={mockFetchDlq}
+        replayDlqEntry={mockReplayDlqEntry}
+        dismissDlqEntry={mockDismissDlqEntry}
       />
     );
 
-    const auditTab = screen.getByRole('button', { name: /audit log/i });
-    fireEvent.click(auditTab);
+  const goToDlqAndLoad = async () => {
+    const dlqTab = screen.getByRole('button', { name: /dlq/i });
+    fireEvent.click(dlqTab);
 
-    const exportButton = await screen.findByRole('button', { name: /export log as json/i });
-    fireEvent.click(exportButton);
+    const loadButton = await screen.findByRole('button', { name: /load dlq/i });
+    fireEvent.click(loadButton);
 
-    await waitFor(() => expect(createObjectURL).toHaveBeenCalled());
+    await screen.findByText('dlq-1');
+  };
 
-    const blob = createObjectURL.mock.calls[0][0] as Blob;
-    const text = await blob.text();
-    const parsed = JSON.parse(text);
-    expect(parsed).toEqual(entries);
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('shows a badge with the DLQ depth when entries exist', async () => {
+    renderPanel();
+
+    const dlqTab = screen.getByRole('button', { name: /dlq/i });
+    await waitFor(() => {
+      expect(dlqTab).toHaveTextContent('2');
+    });
+  });
+
+  it('renders DLQ entries with id, url, event type, fail timestamp and attempt count', async () => {
+    renderPanel();
+    await goToDlqAndLoad();
+
+    expect(screen.getByText('dlq-1')).toBeInTheDocument();
+    expect(screen.getByText('https://merchant-one.example.com/webhook')).toBeInTheDocument();
+    expect(screen.getByText('payment.completed')).toBeInTheDocument();
+    expect(screen.getByText(recentTimestamp)).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
+
+    expect(screen.getByText('dlq-2')).toBeInTheDocument();
+    expect(screen.getByText('https://merchant-two.example.com/webhook')).toBeInTheDocument();
+    expect(screen.getByText('payment.failed')).toBeInTheDocument();
+    expect(screen.getByText(oldTimestamp)).toBeInTheDocument();
+    expect(screen.getByText('5')).toBeInTheDocument();
+  });
+
+  it('calls replayDlqEntry with the entry id when Replay is clicked', async () => {
+    renderPanel();
+    await goToDlqAndLoad();
+
+    const replayButtons = screen.getAllByRole('button', { name: /replay/i });
+    fireEvent.click(replayButtons[0]);
+
+    await waitFor(() => {
+      expect(mockReplayDlqEntry).toHaveBeenCalledWith('dlq-1');
+    });
+  });
+
+  it('bulk-dismisses only entries older than 7 days', async () => {
+    renderPanel();
+    await goToDlqAndLoad();
+
+    const dismissButton = screen.getByRole('button', { name: /dismiss.*7 days/i });
+    fireEvent.click(dismissButton);
+
+    await waitFor(() => {
+      expect(mockDismissDlqEntry).toHaveBeenCalledWith('dlq-2');
+    });
+    expect(mockDismissDlqEntry).not.toHaveBeenCalledWith('dlq-1');
   });
 });

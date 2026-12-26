@@ -145,6 +145,11 @@ jobs:
         run: cargo test --all-features --locked
         working-directory: contracts/payment-processing-contract
 
+      # BE-056: run the multisig-payment-service test suite so the new tests
+      # are enforced in CI.
+      - name: Run multisig-payment-service tests
+        run: cargo test -p multisig-payment-service --locked
+
   # DO-031: Run the Node.js / TypeScript package test suites. This job runs in
   # parallel with the Rust `test` job (no `needs` dependency) and fails if any
   # package's test suite fails (no continue-on-error).
@@ -213,6 +218,62 @@ jobs:
             ${{ matrix.package }}/lcov.info
           if-no-files-found: ignore
           retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
+
+  # MISC-067: Automated accessibility scan for the main rendered frontend views
+  # (CheckoutWidget, PaymentTable, AdminPanel) using @axe-core/playwright.
+  # The job fails on any WCAG 2.1 AA violation and always uploads the generated
+  # accessibility report as an artifact for review.
+  accessibility:
+    name: Accessibility Scan (WCAG 2.1 AA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning::No package-lock.json in frontend; falling back to npm install."
+            npm install
+          fi
+
+      - name: Install Playwright browsers
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Run accessibility tests
+        working-directory: frontend
+        run: npm run test:a11y
+
+      - name: Write accessibility summary
+        if: always()
+        run: |
+          echo "## Accessibility Scan (WCAG 2.1 AA)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Views | CheckoutWidget, PaymentTable, AdminPanel |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Standard | WCAG 2.1 AA |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload accessibility report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accessibility-report
+          path: |
+            frontend/accessibility-report/
+            frontend/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 30
 
   # T-011: Property-based tests — run as a separate CI job so failures are
   # surfaced independently of the main unit-test suite.
@@ -1178,6 +1239,15 @@ jobs:
         # on-demand audit run uses current data.
         run: cargo audit --deny warnings --update
 
+  # T-039: Weekly mutation testing with cargo-mutants. Line coverage alone does
+  # not measure test quality — a surviving mutant means a test passed even
+  # though the logic was broken. Runs on the weekly Monday schedule and on
+  # manual dispatch only, so it never blocks normal PR runs.
+  mutation-tests:
+    name: Mutation Tests (cargo-mutants)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1')
+
   # MISC-058: Weekly npm dependency audit for all Node.js packages. Runs on the
   # weekly schedule (see `on.schedule`) and on demand. Fails the job on any
   # high or critical vulnerability and files a GitHub issue with the audit
@@ -1294,3 +1364,73 @@ jobs:
             echo "::error::docs/contract-abi.json is out of sync with the contract ABI. Regenerate it with 'stellar contract inspect --wasm target/wasm32-unknown-unknown/release/payment_processing_contract.wasm --output json > docs/contract-abi.json' and commit the result."
             exit 1
           fi
+
+      - name: Get rustc version
+        id: rustc-version
+        run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-mutants-${{ steps.rustc-version.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mutants-${{ steps.rustc-version.outputs.version }}-
+            ${{ runner.os }}-cargo-mutants-
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Run mutation tests
+        # Non-blocking: a low mutation score is reported, not enforced, so this
+        # job never fails the weekly run. See docs/testing.md for local usage.
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo mutants --all-features --locked --output mutants.out 2>&1 | tee mutants.log
+        working-directory: contracts/payment-processing-contract
+
+      - name: Report mutation score and surviving mutants
+        if: always()
+        run: |
+          OUT=contracts/payment-processing-contract/mutants.out
+          echo "## Mutation Testing Report (cargo-mutants)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$OUT/mutants.json" ]; then
+            TOTAL=$(jq '. | length' "$OUT/mutants.json")
+            CAUGHT=$(jq '[.[] | select(.summary == "CaughtMutant")] | length' "$OUT/mutants.json")
+            MISSED=$(jq '[.[] | select(.summary == "MissedMutant")] | length' "$OUT/mutants.json")
+            TIMEOUT=$(jq '[.[] | select(.summary == "Timeout")] | length' "$OUT/mutants.json")
+            UNVIABLE=$(jq '[.[] | select(.summary == "Unviable")] | length' "$OUT/mutants.json")
+            SCORE=$(awk "BEGIN { if ($TOTAL > 0) printf \"%.1f\", ($CAUGHT / $TOTAL) * 100; else print \"0.0\" }")
+            echo "| Total mutants | ${TOTAL} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Caught | ${CAUGHT} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Missed (surviving) | ${MISSED} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Timeout | ${TIMEOUT} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Unviable | ${UNVIABLE} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| Mutation score | ${SCORE}% |" >> "$GITHUB_STEP_SUMMARY"
+            echo "Mutation score: ${SCORE}% (${CAUGHT}/${TOTAL} caught, ${MISSED} surviving)"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### Surviving mutants" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.[] | select(.summary == "MissedMutant") | "\(.scenario.file) \(.scenario.function // "") — \(.scenario.description // "")"' "$OUT/mutants.json" >> "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| Status | ⚠️ mutants.json not found — see mutants.log artifact |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::cargo-mutants did not produce mutants.json; inspect the mutants-output artifact."
+          fi
+
+      - name: Upload mutation testing output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-output
+          path: |
+            contracts/payment-processing-contract/mutants.out/
+            contracts/payment-processing-contract/mutants.log
+          if-no-files-found: ignore
+          retention-days: 30

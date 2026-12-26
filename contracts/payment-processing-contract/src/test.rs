@@ -720,26 +720,123 @@ fn test_contact_info_rejects_over_max_length() {
     );
 }
 
-/// An XSS payload containing angle brackets is printable ASCII and should be
-/// accepted by the contract (the contract stores what the caller provides;
-/// frontend rendering MUST escape output). This test documents the trust boundary.
+/// SEC-029: an XSS payload containing a script tag must be rejected at the
+/// contract level for both `register_merchant` and `update_merchant`.
 #[test]
-fn test_contact_info_xss_payload_is_printable_ascii_accepted_by_contract() {
+fn test_contact_info_xss_payload_rejected_on_register() {
     let (env, client) = setup();
     let merchant = Address::generate(&env);
-    // Angle brackets are printable ASCII (0x3C, 0x3E) — the contract stores them.
-    // Frontends are responsible for HTML-escaping on render.
-    let xss_attempt = String::from_str(&env, "<script>alert(1)</script>");
+    let xss_attempt = String::from_str(&env, "<script>alert('xss')</script>");
+    assert_eq!(
+        client.try_register_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &xss_attempt,
+            &MerchantCategory::Retail,
+            &None
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SEC-029: `update_merchant` must reject a script-tag payload in `contact_info`.
+#[test]
+fn test_contact_info_xss_payload_rejected_on_update() {
+    let (env, client) = setup();
+    let merchant = Address::generate(&env);
     client.register_merchant(
         &merchant,
         &str(&env, "Store"),
         &str(&env, "desc"),
-        &xss_attempt,
+        &str(&env, "valid@email.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    let xss_attempt = String::from_str(&env, "<script>alert('xss')</script>");
+    assert_eq!(
+        client.try_update_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &str(&env, "desc"),
+            &xss_attempt,
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+    // The stored contact_info must be unchanged after the rejected update.
+    let m = client.get_merchant(&merchant);
+    assert_eq!(m.contact_info, str(&env, "valid@email.com"));
+}
+
+/// SEC-029: benign contact info (an email address) must still be accepted.
+#[test]
+fn test_contact_info_benign_email_accepted() {
+    let (env, client) = setup();
+    let merchant = Address::generate(&env);
+    let email = str(&env, "support@example.com");
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &email,
         &MerchantCategory::Retail,
         &None,
     );
     let m = client.get_merchant(&merchant);
-    assert_eq!(m.contact_info, xss_attempt);
+    assert_eq!(m.contact_info, email);
+}
+
+/// SEC-029: other free-form string fields must also reject script tags.
+#[test]
+fn test_other_free_form_fields_reject_script_tags() {
+    let (env, client) = setup();
+    let merchant = Address::generate(&env);
+    let xss = String::from_str(&env, "<script>alert('xss')</script>");
+
+    // Merchant name
+    assert_eq!(
+        client.try_register_merchant(
+            &merchant,
+            &xss,
+            &str(&env, "desc"),
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Merchant description
+    assert_eq!(
+        client.try_register_merchant(
+            &merchant,
+            &str(&env, "Store"),
+            &xss,
+            &str(&env, "c@c.com"),
+            &MerchantCategory::Retail,
+            &None
+        ),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+
+    // Register a valid merchant, then check update_merchant rejects script tags
+    // in name and description.
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    assert_eq!(
+        client.try_update_merchant(&merchant, &xss, &str(&env, "desc"), &str(&env, "c@c.com")),
+        Err(Ok(PaymentError::InvalidInput))
+    );
+    assert_eq!(
+        client.try_update_merchant(&merchant, &str(&env, "Store"), &xss, &str(&env, "c@c.com")),
+        Err(Ok(PaymentError::InvalidInput))
+    );
 }
 
 /// update_merchant must also enforce contact_info validation.
@@ -1136,6 +1233,40 @@ fn test_full_refund_flow_with_balance_assertions() {
     assert_eq!(record.status, PaymentStatus::FullyRefunded);
     assert_eq!(token_client.balance(&payer), payer_before + 1000);
     assert_eq!(token_client.balance(&merchant), merchant_before - 1000);
+}
+
+/// SC-057: initiating a refund on a payment that is already fully refunded must
+/// be rejected before any RefundRecord is created.
+#[test]
+fn test_initiate_refund_on_fully_refunded_payment_fails() {
+    let (env, client) = setup();
+    let (_admin, merchant, payer, _token) = setup_paid_order(&env, &client);
+
+    // Fully refund the payment.
+    client.initiate_refund(
+        &payer,
+        &bytes(&env, "REFUND_FULL"),
+        &bytes(&env, "ORDER_001"),
+        &1000,
+        &str(&env, "Full refund"),
+    );
+    client.approve_refund(&merchant, &bytes(&env, "REFUND_FULL"), &None);
+    client.execute_refund(&merchant, &bytes(&env, "REFUND_FULL"));
+
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.status, PaymentStatus::FullyRefunded);
+
+    // A further refund initiation must be rejected.
+    assert_eq!(
+        client.try_initiate_refund(
+            &payer,
+            &bytes(&env, "REFUND_EXTRA"),
+            &bytes(&env, "ORDER_001"),
+            &100,
+            &str(&env, "Extra refund"),
+        ),
+        Err(Ok(PaymentError::PaymentFullyRefunded))
+    );
 }
 
 #[test]
@@ -2458,6 +2589,95 @@ fn test_initiate_multisig_payment_success() {
     assert_eq!(record.status, PaymentStatus::Completed);
 }
 
+/// SC-063: Degenerate multisig case with exactly one required signer.
+/// The payment must not be executed before any signature is added, and must
+/// execute after a single `sign_multisig_payment` call.
+#[test]
+fn test_multisig_one_signer_happy_path() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let signer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &signer, 5000);
+
+    let order = PaymentOrder {
+        order_id: bytes(&env, "MS_ONE"),
+        merchant_address: merchant.clone(),
+        payer: signer.clone(),
+        token: token.clone(),
+        amount: 1000,
+        description: str(&env, "Single-signer multisig order"),
+        expires_at: 0,
+    };
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer.clone());
+
+    client.initiate_multisig_payment(&signer, &bytes(&env, "MS_ONE"), &order, &signers);
+
+    // Before any signature: not executed, no signatures recorded.
+    let ms_before = client.get_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+    assert_eq!(ms_before.required_signers.len(), 1);
+    assert_eq!(ms_before.signatures.len(), 0);
+    assert!(!ms_before.executed);
+    assert_eq!(
+        client.try_get_payment_by_id(&signer, &bytes(&env, "MS_ONE")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+
+    // A single signature satisfies the threshold of one.
+    client.sign_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+
+    let ms_after = client.get_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+    assert_eq!(ms_after.signatures.len(), 1);
+    if !ms_after.executed {
+        client.execute_multisig_payment(&signer, &bytes(&env, "MS_ONE"));
+    }
+
+    let record = client.get_payment_by_id(&signer, &bytes(&env, "MS_ONE"));
+    assert_eq!(record.amount, 1000);
+    assert_eq!(record.status, PaymentStatus::Completed);
+
+    // Merchant must have received the tokens.
+    let merchant_balance = soroban_sdk::token::TokenClient::new(&env, &token).balance(&merchant);
+    assert_eq!(merchant_balance, 1000);
+}
+
+/// SC-064: `get_payment_by_id` must not leak payment existence to
+/// unauthorised callers — both an existing payment and a non-existent one
+/// must return `PaymentNotFound`.
+#[test]
+fn test_get_payment_by_id_unauthorized_returns_not_found() {
+    let (env, client) = setup();
+    let (_admin, _merchant, payer, _token) = setup_paid_order(&env, &client);
+    let outsider = Address::generate(&env);
+
+    // Existing payment, unauthorised caller -> PaymentNotFound.
+    assert_eq!(
+        client.try_get_payment_by_id(&outsider, &bytes(&env, "ORDER_001")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+
+    // Non-existent payment, same outsider -> identical error.
+    assert_eq!(
+        client.try_get_payment_by_id(&outsider, &bytes(&env, "DOES_NOT_EXIST")),
+        Err(Ok(PaymentError::PaymentNotFound))
+    );
+
+    // The legitimate payer can still read the payment.
+    let record = client.get_payment_by_id(&payer, &bytes(&env, "ORDER_001"));
+    assert_eq!(record.amount, 1000);
+}
+
 #[test]
 fn test_multisig_insufficient_signatures_fails() {
     let (env, client) = setup();
@@ -2805,6 +3025,54 @@ fn test_create_subscription_success() {
     assert_eq!(sub.status, crate::types::SubscriptionStatus::Active);
 }
 
+/// SC-061: create_subscription must emit a `subscription_created` event with
+/// payload (subscription_id, payer, merchant, interval, amount, token).
+#[test]
+fn test_create_subscription_emits_event() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    let sub_id = bytes(&env, "SUB_EVT");
+    let plan = make_plan(&env, &token);
+
+    let before = env.events().all().len();
+    client.create_subscription(&payer, &merchant, &sub_id, &plan);
+
+    let events = env.events().all();
+    assert!(
+        events.len() > before,
+        "subscription_created event must be emitted"
+    );
+
+    let topic = soroban_sdk::Symbol::new(&env, "subscription_created");
+    let mut found = false;
+    for i in before..events.len() {
+        let (_contract, topics, data) = events.get(i).unwrap();
+        if topics.len() > 0 && topics.get(0).unwrap() == topic.clone().into() {
+            let (ev_sub_id, ev_payer, ev_merchant, ev_interval, ev_amount, ev_token): (
+                Bytes,
+                Address,
+                Address,
+                u64,
+                i128,
+                Address,
+            ) = data.try_into().unwrap();
+            assert_eq!(ev_sub_id, sub_id);
+            assert_eq!(ev_payer, payer);
+            assert_eq!(ev_merchant, merchant);
+            assert_eq!(ev_interval, plan.interval);
+            assert_eq!(ev_amount, plan.amount);
+            assert_eq!(ev_token, token);
+            found = true;
+        }
+    }
+    assert!(found, "subscription_created event with expected payload not found");
+}
+
 #[test]
 fn test_create_subscription_duplicate_fails() {
     let (env, client) = setup();
@@ -2835,6 +3103,44 @@ fn test_create_subscription_zero_interval_fails() {
     assert_eq!(
         client.try_create_subscription(&payer, &merchant, &bytes(&env, "SUB_BAD"), &bad_plan),
         Err(Ok(PaymentError::InvalidInput))
+    );
+}
+
+/// SC-071: a subscription plan with `amount = 0` must be rejected with
+/// `InvalidAmount` so no zero-value token transfers can be scheduled.
+#[test]
+fn test_create_subscription_zero_amount_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    let mut bad_plan = make_plan(&env, &token);
+    bad_plan.amount = 0;
+    assert_eq!(
+        client.try_create_subscription(&payer, &merchant, &bytes(&env, "SUB_ZERO"), &bad_plan),
+        Err(Ok(PaymentError::InvalidAmount))
+    );
+}
+
+/// SC-071: a subscription plan with a negative `amount` must be rejected with
+/// `InvalidAmount` so no negative-value token transfers can be scheduled.
+#[test]
+fn test_create_subscription_negative_amount_fails() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    let mut bad_plan = make_plan(&env, &token);
+    bad_plan.amount = -1;
+    assert_eq!(
+        client.try_create_subscription(&payer, &merchant, &bytes(&env, "SUB_NEG"), &bad_plan),
+        Err(Ok(PaymentError::InvalidAmount))
     );
 }
 
@@ -3339,6 +3645,60 @@ fn test_process_subscription_payment_cancelled_fails() {
     let sub_id = bytes(&env, "SUB_001");
     client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
     client.cancel_subscription(&payer, &sub_id);
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::SubscriptionNotActive))
+    );
+}
+
+/// SC-062: cancelling a subscription must prevent any subsequent charge, even
+/// after the interval has elapsed.
+#[test]
+fn test_cancel_subscription_blocks_subsequent_charge() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    let sub_id = bytes(&env, "SUB_CANCEL_RACE");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // Cancel before any charge happens.
+    client.cancel_subscription(&payer, &sub_id);
+
+    // Even after the interval would have elapsed, the charge must be rejected.
+    env.ledger().with_mut(|l| l.timestamp = 10_000_000);
+    assert_eq!(
+        client.try_process_subscription_payment(&payer, &sub_id),
+        Err(Ok(PaymentError::SubscriptionNotActive))
+    );
+}
+
+/// SC-062: cancel_pending_charge must prevent the next scheduled charge from
+/// being processed for the current interval.
+#[test]
+fn test_cancel_pending_charge_prevents_next_charge() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(&merchant, &str(&env, "Store"), &str(&env, "desc"), &str(&env, "c@c.com"), &MerchantCategory::Retail, &None);
+    mint(&env, &token, &payer, 5000);
+
+    let sub_id = bytes(&env, "SUB_PENDING");
+    client.create_subscription(&payer, &merchant, &sub_id, &make_plan(&env, &token));
+
+    // Cancel the pending charge before the next interval.
+    client.cancel_pending_charge(&payer, &sub_id);
+
+    // The next charge must be rejected.
+    env.ledger().with_mut(|l| l.timestamp = 10_000_000);
     assert_eq!(
         client.try_process_subscription_payment(&payer, &sub_id),
         Err(Ok(PaymentError::SubscriptionNotActive))
@@ -4553,6 +4913,60 @@ fn test_payment_zero_token_address_fails() {
 
 #[test]
 fn test_payer_spend_limit_enforced() {
+    let (env, client) = setup();
+    let admin = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let payer = Address::generate(&env);
+    let token = create_token(&env, &admin);
+
+    client.set_admin(&admins(&env, &admin), &1);
+    client.register_merchant(
+        &merchant,
+        &str(&env, "Store"),
+        &str(&env, "desc"),
+        &str(&env, "c@c.com"),
+        &MerchantCategory::Retail,
+        &None,
+    );
+    mint(&env, &token, &payer, 5000);
+
+    let order = make_order(&env, &merchant, &payer, &token);
+    let (_pk, sig) = sign_order(&env, &order);
+    client.process_payment_with_signature(&payer, &order, &sig, &zero_key(&env));
+
+    client.initiate_refund(
+        &payer,
+        &bytes(&env, "REFUND_MULTI"),
+        &bytes(&env, "ORDER_001"),
+        &500,
+        &str(&env, "disputed"),
+    );
+    client.reject_refund(&merchant, &bytes(&env, "REFUND_MULTI"), &None);
+    client.dispute_refund(&payer, &bytes(&env, "REFUND_MULTI"), &str(&env, "escalating"));
+    assert_eq!(
+        client.get_refund_status(&bytes(&env, "REFUND_MULTI")),
+        RefundStatus::Disputed
+    );
+
+    // A single admin below the threshold of 2 must be rejected.
+    let single_admin = admins(&env, &admin1);
+    let result = client.try_resolve_dispute(&single_admin, &bytes(&env, "REFUND_MULTI"), &true);
+    assert_eq!(result, Err(Ok(PaymentError::Unauthorized)));
+    assert_eq!(
+        client.get_refund_status(&bytes(&env, "REFUND_MULTI")),
+        RefundStatus::Disputed
+    );
+
+    // Meeting the threshold of 2 admins must succeed.
+    client.resolve_dispute(&admin_list, &bytes(&env, "REFUND_MULTI"), &true);
+    assert_eq!(
+        client.get_refund_status(&bytes(&env, "REFUND_MULTI")),
+        RefundStatus::Completed
+    );
+}
+
+#[test]
+fn test_payer_spend_limit() {
     let (env, client) = setup();
     let admin = Address::generate(&env);
     let merchant = Address::generate(&env);

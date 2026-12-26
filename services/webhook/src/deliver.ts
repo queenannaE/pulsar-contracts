@@ -54,6 +54,30 @@ export function filterEventData(
 
 const MAX_ATTEMPTS = 5;
 const BASE_DELAY_MS = 1_000;
+const REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Default maximum number of webhook deliveries that may be in flight at once.
+ * Overridable via the `MAX_CONCURRENT_DELIVERIES` environment variable.
+ */
+export const DEFAULT_MAX_CONCURRENT_DELIVERIES = 10;
+
+/**
+ * Resolve the configured concurrency cap from `MAX_CONCURRENT_DELIVERIES`.
+ * Falls back to {@link DEFAULT_MAX_CONCURRENT_DELIVERIES} when unset or
+ * invalid (non-numeric, zero, or negative).
+ */
+export function getMaxConcurrentDeliveries(): number {
+  const raw = process.env.MAX_CONCURRENT_DELIVERIES;
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_MAX_CONCURRENT_DELIVERIES;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_MAX_CONCURRENT_DELIVERIES;
+  }
+  return Math.floor(parsed);
+}
 
 /**
  * Validate that a webhook target URL uses a secure scheme.
@@ -152,6 +176,50 @@ export async function deliver(
   }
 }
 
+export interface DeliveryTarget {
+  url: string;
+  requestId?: string;
+}
+
+/**
+ * Deliver `payload` to every target concurrently, capping the number of
+ * in-flight deliveries at `maxConcurrency` (defaults to the value of
+ * `MAX_CONCURRENT_DELIVERIES`, or 10).
+ *
+ * Uses `Promise.allSettled` so that a failure for one merchant never prevents
+ * delivery to the others.  The returned promise resolves once every delivery
+ * has settled; it never rejects.
+ */
+export async function deliverToAll(
+  targets: readonly DeliveryTarget[],
+  payload: WebhookPayload,
+  maxConcurrency: number = getMaxConcurrentDeliveries(),
+): Promise<PromiseSettledResult<void>[]> {
+  const cap = Math.max(1, Math.floor(maxConcurrency));
+  const results: PromiseSettledResult<void>[] = new Array(targets.length);
+  let nextIndex = 0;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= targets.length) return;
+      const target = targets[index];
+      try {
+        await deliver(target.url, payload, target.requestId);
+        results[index] = { status: "fulfilled", value: undefined };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  };
+
+  const workerCount = Math.min(cap, targets.length);
+  await Promise.allSettled(
+    Array.from({ length: workerCount }, () => worker()),
+  );
+  return results;
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 export interface PostResult {
@@ -207,6 +275,13 @@ function post(
     if (requestId) {
       headers["X-Request-ID"] = requestId;
     }
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
     const req = lib.request(
       {
         hostname: parsed.hostname,
@@ -219,15 +294,30 @@ function post(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
-          resolve({
-            statusCode: res.statusCode ?? 0,
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
+          const statusCode = res.statusCode ?? 0;
+          if (statusCode < 200 || statusCode >= 300) {
+            reject(new Error(`HTTP ${statusCode}`));
+            return;
+          }
+          resolve();
         });
-        res.on("error", reject);
+        res.on("error", (err) => finish(() => reject(err)));
       },
     );
-    req.on("error", reject);
+
+    // Abort requests to targets that accept the connection but never respond,
+    // so the delivery does not hang and the retry logic in deliver() triggers.
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy();
+      finish(() =>
+        reject(
+          new Error(
+            `Webhook request timed out after ${REQUEST_TIMEOUT_MS}ms`,
+          ),
+        ),
+      );
+    });
+    req.on("error", (err) => finish(() => reject(err)));
     req.write(body);
     req.end();
   });

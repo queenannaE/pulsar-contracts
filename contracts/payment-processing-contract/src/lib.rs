@@ -21,6 +21,8 @@ mod types;
 #[cfg(test)]
 mod repro_tests;
 #[cfg(test)]
+mod payment_receipt_tests;
+#[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
 mod payer_payment_history_tests;
@@ -519,7 +521,14 @@ impl PaymentContract {
     /// # Errors
     /// - [`PaymentError::MerchantAlreadyRegistered`] if the address is already registered and active.
     /// - [`PaymentError::Unauthorized`] if whitelist mode is on and the address is not approved.
-    /// - [`PaymentError::InvalidInput`] if any string field exceeds its length limit.
+    /// - [`PaymentError::InvalidInput`] if any string field exceeds its length limit,
+    ///   contains control characters, or contains HTML/script markup (SEC-029).
+    ///
+    /// # Security (SEC-029)
+    /// `name`, `description`, and `contact_info` are rejected if they contain
+    /// HTML tags or script markup (e.g. `<script>`, `<img onerror=...>`,
+    /// `javascript:` URIs). This is defence in depth: the frontend must still
+    /// render these fields as plain text (never via `dangerouslySetInnerHTML`).
     pub fn register_merchant(
         env: Env,
         merchant_address: Address,
@@ -543,6 +552,13 @@ impl PaymentContract {
             return Err(PaymentError::Unauthorized);
         }
         helper::validate_merchant_fields(&name, &description, &contact_info)?;
+        // SEC-029: reject HTML/script markup in free-form merchant profile
+        // fields at the contract boundary so downstream renderers (indexer →
+        // analytics → dashboard) never receive active markup. Rendering layers
+        // must still escape output; this is defence in depth.
+        helper::validate_no_html(&name)?;
+        helper::validate_no_html(&description)?;
+        helper::validate_no_html(&contact_info)?;
         let merchant = Merchant {
             address: merchant_address.clone(),
             name,
@@ -780,9 +796,11 @@ impl PaymentContract {
         helper::require_multi_admin(&env, admins)?;
         storage::set_token_allowlist_enabled(&env, enabled);
         storage::set_feature_flag(&env, &String::from_str(&env, "token_allowlist_enforced"), enabled);
+        // SC-072: unified allowlist event so the indexer/audit trail can
+        // observe mode changes alongside add/remove operations.
         env.events().publish(
-            (String::from_str(&env, "token_allowlist_mode_set"),),
-            enabled,
+            (String::from_str(&env, "token_allowlist_updated"),),
+            (String::from_str(&env, "mode_change"), enabled),
         );
         Ok(())
     }
@@ -855,9 +873,10 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         helper::require_multi_admin(&env, admins)?;
         storage::set_token_allowed(&env, &token, true);
+        // SC-072: unified allowlist event (action = "add").
         env.events().publish(
-            (String::from_str(&env, "token_allowed"),),
-            token,
+            (String::from_str(&env, "token_allowlist_updated"),),
+            (String::from_str(&env, "add"), token),
         );
         Ok(())
     }
@@ -878,9 +897,10 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         helper::require_multi_admin(&env, admins)?;
         storage::set_token_allowed(&env, &token, false);
+        // SC-072: unified allowlist event (action = "remove").
         env.events().publish(
-            (String::from_str(&env, "token_removed"),),
-            token,
+            (String::from_str(&env, "token_allowlist_updated"),),
+            (String::from_str(&env, "remove"), token),
         );
         Ok(())
     }
@@ -1132,6 +1152,11 @@ impl PaymentContract {
     /// Update mutable profile fields of an existing merchant.
     /// Only the merchant themselves may call this.
     /// Immutable fields (address, registered_at, signing_public_key, active) are preserved.
+    ///
+    /// # Security (SEC-029)
+    /// `name`, `description`, and `contact_info` are validated exactly as in
+    /// [`Self::register_merchant`]: length limits, no control characters, and
+    /// no HTML/script markup.
     pub fn update_merchant(
         env: Env,
         merchant_address: Address,
@@ -1143,6 +1168,10 @@ impl PaymentContract {
         if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
         merchant_address.require_auth();
         helper::validate_merchant_fields(&name, &description, &contact_info)?;
+        // SEC-029: same HTML/script rejection as `register_merchant`.
+        helper::validate_no_html(&name)?;
+        helper::validate_no_html(&description)?;
+        helper::validate_no_html(&contact_info)?;
         let mut merchant =
             storage::get_merchant(&env, &merchant_address).ok_or(PaymentError::MerchantNotFound)?;
         merchant.name = name.clone();
@@ -1217,7 +1246,9 @@ impl PaymentContract {
     /// `Ok(())` on success. Emits `payment_processed`.
     ///
     /// # Errors
-    /// - [`PaymentError::InvalidInput`] if `order.payer` does not match `payer`.
+    /// - [`PaymentError::InvalidInput`] if `order.payer` does not match `payer`,
+    ///   or if `order.description` contains control characters or HTML/script
+    ///   markup (SEC-029).
     /// - [`PaymentError::InvalidAmount`] if `order.amount` ≤ 0.
     /// - [`PaymentError::PaymentAlreadyExists`] if `order.order_id` has already been processed.
     /// - [`PaymentError::PaymentExpired`] if the order's `expires_at` is in the past.
@@ -1246,6 +1277,9 @@ impl PaymentContract {
         helper::validate_token_address(&env, &order.token)?;
         helper::validate_order_id(&order.order_id)?;
         helper::validate_description(&order.description)?;
+        // SEC-029: free-form order description is surfaced in dashboards and
+        // must not carry HTML/script markup.
+        helper::validate_no_html(&order.description)?;
         helper::validate_metadata(&order.metadata)?;
         helper::validate_metadata_size(&order.metadata)?;
         if storage::get_payment(&env, &order.order_id).is_some() {
@@ -1378,6 +1412,50 @@ impl PaymentContract {
             return Err(PaymentError::Unauthorized);
         }
         Ok(refund)
+    }
+
+    /// Initiate a refund for a completed payment (SC-057).
+    ///
+    /// Rejects initiation when the payment is already fully refunded, so no
+    /// extraneous `RefundRecord` is created for a payment with no remaining
+    /// refundable amount.
+    ///
+    /// # Errors
+    /// - [`PaymentError::PaymentNotFound`] if no payment exists for `order_id`.
+    /// - [`PaymentError::PaymentFullyRefunded`] if the payment's status is
+    ///   [`PaymentStatus::FullyRefunded`].
+    pub fn initiate_refund(
+        env: Env,
+        caller: Address,
+        order_id: Bytes,
+        amount: i128,
+    ) -> Result<Bytes, PaymentError> {
+        storage::bump_instance_ttl(&env);
+        if storage::is_paused(&env) { return Err(PaymentError::ContractPaused); }
+        caller.require_auth();
+        let payment =
+            storage::get_payment(&env, &order_id).ok_or(PaymentError::PaymentNotFound)?;
+        if payment.status == PaymentStatus::FullyRefunded {
+            return Err(PaymentError::PaymentFullyRefunded);
+        }
+        if caller != payment.payer && caller != payment.merchant_address {
+            return Err(PaymentError::Unauthorized);
+        }
+        helper::validate_amount(amount)?;
+        let refund_id = Bytes::from_slice(&env, &order_id);
+        let refund = RefundRecord {
+            refund_id: refund_id.clone(),
+            order_id: order_id.clone(),
+            amount,
+            status: RefundStatus::Pending,
+            requested_at: env.ledger().timestamp(),
+        };
+        storage::save_refund(&env, &refund);
+        env.events().publish(
+            (String::from_str(&env, "refund_initiated"),),
+            (refund_id.clone(), order_id, amount),
+        );
+        Ok(refund_id)
     }
 
     /// Process multiple payments from the same payer in a single contract

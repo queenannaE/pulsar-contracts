@@ -74,12 +74,21 @@
     },
     {
       "name": "get_payment_by_id",
-      "doc": "Returns a PaymentRecord. Accessible by the payer, merchant, or admin.",
+      "doc": "Returns a PaymentRecord. Accessible by the payer, merchant, or admin. Returns PaymentNotFound (code 20) both when the order_id does not exist and when the caller is neither the payer nor the merchant, so unauthorised callers cannot probe for the existence of a payment. Unauthorised access attempts emit an unauthorized_payment_access event for audit purposes.",
       "inputs": [
         { "name": "caller",   "type": "Address" },
         { "name": "order_id", "type": "Bytes" }
       ],
       "outputs": [{ "type": "PaymentRecord" }]
+    },
+    {
+      "name": "get_payment_receipt",
+      "doc": "Returns a PaymentReceipt. The caller must authenticate and be the payer, merchant, or an admin; otherwise returns Unauthorized (code 1).",
+      "inputs": [
+        { "name": "caller",   "type": "Address" },
+        { "name": "order_id", "type": "Bytes" }
+      ],
+      "outputs": [{ "type": "PaymentReceipt" }]
     },
     {
       "name": "get_merchant_payment_history",
@@ -433,6 +442,19 @@
         { "name": "description",           "type": "String", "doc": "Max 256 bytes (MAX_DESCRIPTION_LEN). Exceeding it returns InvalidInput (code 50)." }
       ]
     },
+    "PaymentReceipt": {
+      "kind": "struct",
+      "fields": [
+        { "name": "order_id",         "type": "Bytes" },
+        { "name": "amount",           "type": "i128" },
+        { "name": "token",            "type": "Address" },
+        { "name": "merchant_address", "type": "Address" },
+        { "name": "merchant_name",    "type": "String" },
+        { "name": "payer",            "type": "Address" },
+        { "name": "status",           "type": "PaymentStatus" },
+        { "name": "paid_at",          "type": "u64" }
+      ]
+    },
     "RefundRecord": {
       "kind": "struct",
       "fields": [
@@ -715,7 +737,7 @@
     { "code": 10, "name": "MerchantNotFound",            "description": "Merchant is not registered" },
     { "code": 11, "name": "MerchantAlreadyRegistered",   "description": "A merchant with this address is already registered" },
     { "code": 12, "name": "MerchantInactive",            "description": "Merchant account is deactivated" },
-    { "code": 20, "name": "PaymentNotFound",             "description": "Order ID not found" },
+    { "code": 20, "name": "PaymentNotFound",             "description": "Order ID not found, or caller is not authorised to view it (get_payment_by_id returns this for both cases to hide payment existence)" },
     { "code": 21, "name": "PaymentAlreadyExists",        "description": "A payment with this order_id already exists — safe to treat as idempotent" },
     { "code": 22, "name": "InvalidAmount",               "description": "Amount must be greater than zero" },
     { "code": 23, "name": "InvalidSignature",            "description": "ed25519 signature verification failed" },

@@ -1,58 +1,76 @@
 // SPDX-License-Identifier: MIT
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import request from 'supertest';
-import { createApp } from './api';
+import { afterEach, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import type { Pool } from "pg";
+import { createAnalyticsApp } from "./api";
 
-describe('analytics API authentication', () => {
-  const validKey = 'test-analytics-key';
-  let app: ReturnType<typeof createApp>;
+const ROUTES = ["summary", "trends", "segments", "custom-report", "tokens", "timeseries"];
+
+describe("analytics API", () => {
+  let server: Server;
+  let queries: number;
+
+  async function start(): Promise<void> {
+    queries = 0;
+    const pool = {
+      query: async () => {
+        queries += 1;
+        return { rows: [{ payment_count: 2, refund_count: 1 }] };
+      },
+    } as unknown as Pool;
+    server = createAnalyticsApp("", pool).listen(0);
+    await new Promise((resolve) => server.once("listening", resolve));
+  }
+
+  const get = (route: string, authorization?: string) =>
+    fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/analytics/${route}`, {
+      headers: authorization ? { authorization } : {},
+    });
 
   beforeEach(() => {
-    process.env.ANALYTICS_API_KEYS = validKey;
-    app = createApp();
+    process.env.ANALYTICS_API_KEYS = "key-a,key-b";
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     delete process.env.ANALYTICS_API_KEYS;
+    delete process.env.ANALYTICS_RATE_LIMIT_MAX;
+    delete process.env.ANALYTICS_RATE_LIMIT_WINDOW_SECONDS;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   });
 
-  it('returns 401 when no Authorization header is provided', async () => {
-    const res = await request(app).get('/analytics/revenue');
-    expect(res.status).toBe(401);
-  });
-
-  it('returns 401 when the Authorization header is not a Bearer token', async () => {
-    const res = await request(app)
-      .get('/analytics/revenue')
-      .set('Authorization', 'Basic abc123');
-    expect(res.status).toBe(401);
-  });
-
-  it('returns 403 when the API key is invalid', async () => {
-    const res = await request(app)
-      .get('/analytics/revenue')
-      .set('Authorization', 'Bearer wrong-key');
-    expect(res.status).toBe(403);
-  });
-
-  it('allows access with a valid API key', async () => {
-    const res = await request(app)
-      .get('/analytics/revenue')
-      .set('Authorization', `Bearer ${validKey}`);
-    expect(res.status).toBe(200);
-  });
-
-  it('protects every analytics route', async () => {
-    const routes = ['/analytics/revenue', '/analytics/top-merchants', '/analytics/customer-segments'];
-    for (const route of routes) {
-      const unauth = await request(app).get(route);
-      expect(unauth.status).toBe(401);
-
-      const auth = await request(app)
-        .get(route)
-        .set('Authorization', `Bearer ${validKey}`);
-      expect(auth.status).toBe(200);
+  it("protects every analytics route", async () => {
+    await start();
+    for (const route of ROUTES) {
+      assert.equal((await get(route)).status, 401, route);
+      assert.equal((await get(route, "Basic abc")).status, 401, route);
+      assert.equal((await get(route, "Bearer wrong")).status, 403, route);
     }
+    assert.equal(queries, 0);
+  });
+
+  it("serves the summary to a valid key", async () => {
+    await start();
+    const res = await get("summary", "Bearer key-a");
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as { refund_rate: number }).refund_rate, 0.5);
+  });
+
+  it("serves the remaining reports to a valid key", async () => {
+    await start();
+    for (const route of ["trends", "segments", "custom-report?merchant_id=m", "tokens"]) {
+      assert.equal((await get(route, "Bearer key-a")).status, 200, route);
+    }
+  });
+
+  it("defaults to 60 requests per minute", async () => {
+    await start();
+    for (let i = 0; i < 60; i += 1) {
+      assert.equal((await get("summary", "Bearer key-a")).status, 200);
+    }
+    assert.equal((await get("summary", "Bearer key-a")).status, 429);
   });
 
   it('returns 404 with MerchantNotFound for an unknown merchant_id on custom-report', async () => {
@@ -80,9 +98,38 @@ describe('analytics API authentication', () => {
     expect(res.body.meta).toEqual({ start, end, record_count: 0 });
     expect(res.body.empty).toBe(true);
   });
+
+  it("returns an empty-state meta payload for trends when no data exists", async () => {
+    await start();
+    const start = "2024-01-01";
+    const end = "2024-01-31";
+    const res = await get(`trends?start=${start}&end=${end}`, "Bearer key-a");
+
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      trends: unknown[];
+      meta: { start: string; end: string; record_count: number };
+      empty: boolean;
+    };
+    assert.deepEqual(body.trends, []);
+    assert.deepEqual(body.meta, { start, end, record_count: 0 });
+    assert.equal(body.empty, true);
+  });
+
+  it("matches the summary response snapshot", async () => {
+    await start();
+    const res = await get("summary", "Bearer key-a");
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      payment_count: 2,
+      refund_count: 1,
+      refund_rate: 0.5,
+    });
+  });
 });
 
-describe('analytics API summary response schema', () => {
+describe('analytics cache metrics', () => {
   const validKey = 'test-analytics-key';
   let app: ReturnType<typeof createApp>;
 
@@ -95,17 +142,46 @@ describe('analytics API summary response schema', () => {
     delete process.env.ANALYTICS_API_KEYS;
   });
 
-  // Snapshot test for GET /analytics/summary.
-  // The snapshot covers payment_count, total_payment_volume, refund_count,
-  // refund_rate, top_merchants_by_volume and any other fields returned by the
-  // endpoint. If the response schema changes intentionally, update the
-  // snapshot manually (e.g. `vitest -u`) and review the diff carefully.
-  it('matches the summary response snapshot', async () => {
-    const res = await request(app)
-      .get('/analytics/summary')
-      .set('Authorization', `Bearer ${validKey}`);
+  it('counts hits and misses in AnalyticsCache', async () => {
+    const cache = new AnalyticsCache<number>(60_000);
+    expect(cache.hitCount).toBe(0);
+    expect(cache.missCount).toBe(0);
 
+    // First get is a miss
+    expect(cache.get('a')).toBeUndefined();
+    expect(cache.missCount).toBe(1);
+    expect(cache.hitCount).toBe(0);
+
+    // getOrCompute on a missing key computes and counts a miss
+    const computed = await cache.getOrCompute('a', async () => 42);
+    expect(computed).toBe(42);
+    expect(cache.missCount).toBe(2);
+    expect(cache.hitCount).toBe(0);
+
+    // Subsequent get is a hit
+    expect(cache.get('a')).toBe(42);
+    expect(cache.hitCount).toBe(1);
+    expect(cache.missCount).toBe(2);
+
+    // getOrCompute on a cached key is a hit and does not recompute
+    let calls = 0;
+    const cached = await cache.getOrCompute('a', async () => {
+      calls += 1;
+      return 99;
+    });
+    expect(cached).toBe(42);
+    expect(calls).toBe(0);
+    expect(cache.hitCount).toBe(2);
+    expect(cache.missCount).toBe(2);
+  });
+
+  it('exposes cache hit/miss counters on /health', async () => {
+    const res = await request(app)
+      .get('/health')
+      .set('Authorization', `Bearer ${validKey}`);
     expect(res.status).toBe(200);
-    expect(res.body).toMatchSnapshot();
+    expect(res.body.cache).toBeDefined();
+    expect(typeof res.body.cache.hitCount).toBe('number');
+    expect(typeof res.body.cache.missCount).toBe('number');
   });
 });

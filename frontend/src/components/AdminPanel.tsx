@@ -18,6 +18,21 @@ interface Merchant {
   active: boolean;
 }
 
+interface DlqEntry {
+  id: string;
+  merchantUrl?: string;
+  payload?: { event?: string };
+  failedAt: string;
+  attempts: number;
+}
+
+interface DlqResponse {
+  depth: number;
+  threshold?: number;
+  thresholdExceeded?: boolean;
+  entries: DlqEntry[];
+}
+
 interface AdminPanelProps {
   /**
    * Optional hint for the expected admin address. The actual admin is always
@@ -32,6 +47,12 @@ interface AdminPanelProps {
   deactivateMerchant: (address: string, caller: string) => Promise<string>;
   /** Async fn to trigger cleanup. Returns txHash. */
   triggerCleanup: (caller: string) => Promise<string>;
+  /** Optional async fn to fetch DLQ entries from the admin API. */
+  fetchDlq?: () => Promise<DlqResponse>;
+  /** Optional async fn to replay a single DLQ entry. */
+  replayDlqEntry?: (id: string) => Promise<void>;
+  /** Optional async fn to dismiss a single DLQ entry. */
+  dismissDlqEntry?: (id: string) => Promise<void>;
 }
 
 export function AdminPanel(props: AdminPanelProps) {
@@ -48,6 +69,9 @@ function AdminPanelContent({
   fetchMerchants,
   deactivateMerchant,
   triggerCleanup,
+  fetchDlq,
+  replayDlqEntry,
+  dismissDlqEntry,
 }: AdminPanelProps) {
   const auth = useAdminAuth(adminAddress);
   const { log, record, exportLogAsJson } = useAuditLog();
@@ -55,13 +79,77 @@ function AdminPanelContent({
   const merchantsCall = useContractCall<Merchant[]>();
   const cleanupCall = useContractCall<null>();
   const deactivateCall = useContractCall<null>();
+  const dlqCall = useContractCall<DlqResponse>();
+  const dlqActionCall = useContractCall<null>();
 
   const [stats, setStats] = useState<GlobalStats | null>(null);
   const [merchants, setMerchants] = useState<Merchant[]>([]);
-  const [tab, setTab] = useState<"stats" | "merchants" | "log">("stats");
+  const [dlq, setDlq] = useState<DlqResponse | null>(null);
+  const [dlqDepth, setDlqDepth] = useState(0);
+  const [tab, setTab] = useState<"stats" | "merchants" | "dlq" | "log">("stats");
   const [pendingDeactivation, setPendingDeactivation] = useState<Merchant | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+  async function loadDlq() {
+    if (!fetchDlq) return;
+    await dlqCall.execute(async () => {
+      const data = await fetchDlq();
+      setDlq(data);
+      setDlqDepth(data.depth ?? data.entries.length);
+      record("fetch_dlq", auth.address!);
+      return { result: data, txHash: "" };
+    });
+  }
+
+  useEffect(() => {
+    if (!auth.isAdmin || !fetchDlq) return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const data = await fetchDlq();
+        if (!cancelled) {
+          setDlq(data);
+          setDlqDepth(data.depth ?? data.entries.length);
+        }
+      } catch {
+        // Polling failures are surfaced when the user opens the DLQ tab.
+      }
+    };
+    refresh();
+    const interval = setInterval(refresh, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [auth.isAdmin, fetchDlq]);
+
+  async function handleReplayDlqEntry(id: string) {
+    if (!replayDlqEntry) return;
+    await dlqActionCall.execute(async () => {
+      await replayDlqEntry(id);
+      record("replay_dlq_entry", auth.address!, id);
+      return { result: null, txHash: "" };
+    });
+    await loadDlq();
+  }
+
+  async function handleDismissOldDlqEntries() {
+    if (!dismissDlqEntry || !dlq) return;
+    const cutoff = Date.now() - SEVEN_DAYS_MS;
+    const stale = dlq.entries.filter(e => new Date(e.failedAt).getTime() < cutoff);
+    if (stale.length === 0) return;
+    await dlqActionCall.execute(async () => {
+      for (const entry of stale) {
+        await dismissDlqEntry(entry.id);
+      }
+      record("dismiss_dlq_entries", auth.address!, `${stale.length} entries`);
+      return { result: null, txHash: "" };
+    });
+    await loadDlq();
+  }
 
   useEffect(() => {
     if (!pendingDeactivation) return;
@@ -120,6 +208,14 @@ function AdminPanelContent({
     };
   }, [pendingDeactivation]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("tab") === tab) return;
+    url.searchParams.set("tab", tab);
+    window.history.replaceState(null, "", url.toString());
+  }, [tab]);
+
   async function loadStats() {
     await statsCall.execute(async () => {
       const data = await fetchStats();
@@ -162,6 +258,7 @@ function AdminPanelContent({
       <div className="flex flex-col items-center justify-center min-h-[200px] gap-4">
         <p className="text-[var(--color-text-muted)] text-sm">Connect your admin wallet to continue.</p>
         <button
+          type="button"
           onClick={auth.connect}
           className="rounded-lg bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] text-white py-2 px-6 text-sm font-medium transition-colors"
         >
@@ -183,7 +280,7 @@ function AdminPanelContent({
     return (
       <div className="space-y-3">
         <ErrorMessage message={`Failed to verify admin access: ${auth.error}`} />
-        <button onClick={auth.disconnect} className="underline text-sm text-[var(--color-text-muted)]">
+        <button type="button" onClick={auth.disconnect} className="underline text-sm text-[var(--color-text-muted)]">
           Disconnect
         </button>
       </div>
@@ -194,7 +291,7 @@ function AdminPanelContent({
     return (
       <div className="rounded-md bg-red-50 dark:bg-red-900/30 border border-red-300 dark:border-red-700 p-4 text-sm text-red-700 dark:text-red-300">
         Connected address is not the contract admin.{" "}
-        <button onClick={auth.disconnect} className="underline">Disconnect</button>
+        <button type="button" onClick={auth.disconnect} className="underline">Disconnect</button>
       </div>
     );
   }
@@ -206,23 +303,37 @@ function AdminPanelContent({
         <h1 className="text-xl font-semibold text-[var(--color-text)]">Admin Panel</h1>
         <div className="flex items-center gap-3 text-xs text-[var(--color-text-muted)]">
           <span className="font-mono truncate max-w-[160px]">{auth.address}</span>
-          <button onClick={auth.disconnect} className="underline">Disconnect</button>
+          <button type="button" onClick={auth.disconnect} className="underline">Disconnect</button>
         </div>
       </div>
 
       {/* Tabs */}
       <div className="flex gap-2 border-b border-[var(--color-border)]">
-        {(["stats", "merchants", "log"] as const).map(t => (
+        {(["stats", "merchants", "dlq", "log"] as const).map(t => (
           <button
             key={t}
+            id={`admin-tab-${t}`}
+            role="tab"
+            type="button"
+            aria-selected={tab === t}
+            aria-controls={`admin-panel-${t}`}
+            tabIndex={tab === t ? 0 : -1}
             onClick={() => setTab(t)}
-            className={`pb-2 px-3 text-sm font-medium capitalize transition-colors ${
+            className={`pb-2 px-3 text-sm font-medium uppercase transition-colors flex items-center gap-1.5 ${
               tab === t
                 ? "border-b-2 border-[var(--color-primary)] text-[var(--color-primary)]"
                 : "text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
             }`}
           >
             {t}
+            {t === "dlq" && dlqDepth > 0 && (
+              <span
+                className="rounded-full bg-red-500 text-white text-[10px] leading-none px-1.5 py-0.5 tabular-nums"
+                aria-label={`${dlqDepth} dead-letter entries`}
+              >
+                {dlqDepth}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -294,12 +405,13 @@ function AdminPanelContent({
           {deactivateCall.state.status === "error" && <ErrorMessage message={deactivateCall.state.message} />}
           {merchants.length > 0 && (
             <table className="w-full text-sm border-collapse">
+              <caption className="sr-only">Registered merchants</caption>
               <thead>
                 <tr className="text-left text-[var(--color-text-muted)] border-b border-[var(--color-border)]">
-                  <th className="py-2 pr-4">Address</th>
-                  <th className="py-2 pr-4">Name</th>
-                  <th className="py-2 pr-4">Status</th>
-                  <th className="py-2">Action</th>
+                  <th scope="col" className="py-2 pr-4">Address</th>
+                  <th scope="col" className="py-2 pr-4">Name</th>
+                  <th scope="col" className="py-2 pr-4">Status</th>
+                  <th scope="col" className="py-2">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -308,20 +420,87 @@ function AdminPanelContent({
                     <td className="py-2 pr-4 font-mono text-xs truncate max-w-[140px]">{m.address}</td>
                     <td className="py-2 pr-4">{m.name}</td>
                     <td className="py-2 pr-4">
-                      <span className={`text-xs font-medium ${m.active ? "text-green-600 dark:text-green-400" : "text-red-500 dark:text-red-400"}`}>
+                      <span className={`text-xs font-medium ${m.active ? "text-green-700 dark:text-green-400" : "text-red-700 dark:text-red-400"}`}>
                         {m.active ? "Active" : "Inactive"}
                       </span>
                     </td>
                     <td className="py-2">
                       {m.active && (
                         <button
+                          type="button"
                           onClick={() => setPendingDeactivation(m)}
                           disabled={deactivateCall.state.status === "loading"}
-                          className="text-xs text-red-600 dark:text-red-400 underline disabled:opacity-50"
+                          aria-label={`Deactivate merchant ${m.name}`}
+                          className="text-xs text-red-700 dark:text-red-400 underline disabled:opacity-50"
                         >
                           Deactivate
                         </button>
                       )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {/* DLQ tab */}
+      {tab === "dlq" && (
+        <div className="space-y-3">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={loadDlq}
+              disabled={!fetchDlq || dlqCall.state.status === "loading"}
+              className="rounded-lg bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] disabled:opacity-50 text-white py-1.5 px-4 text-sm font-medium transition-colors flex items-center gap-2"
+            >
+              {dlqCall.state.status === "loading" ? <Spinner label="Loading…" /> : "Refresh DLQ"}
+            </button>
+            <button
+              onClick={handleDismissOldDlqEntries}
+              disabled={!dismissDlqEntry || !dlq || dlqActionCall.state.status === "loading"}
+              className="rounded-lg border border-[var(--color-border)] hover:bg-[var(--color-surface)] disabled:opacity-50 text-[var(--color-text)] py-1.5 px-4 text-sm transition-colors"
+            >
+              Dismiss entries older than 7 days
+            </button>
+          </div>
+          {!fetchDlq && (
+            <p className="text-sm text-[var(--color-text-muted)]">DLQ API is not configured.</p>
+          )}
+          {dlqCall.state.status === "error" && <ErrorMessage message={dlqCall.state.message} />}
+          {dlqActionCall.state.status === "error" && <ErrorMessage message={dlqActionCall.state.message} />}
+          {dlqActionCall.state.status === "success" && <SuccessBanner txHash={dlqActionCall.state.txHash} />}
+          {dlq && dlq.entries.length === 0 && (
+            <p className="text-sm text-[var(--color-text-muted)]">No dead-letter entries.</p>
+          )}
+          {dlq && dlq.entries.length > 0 && (
+            <table className="w-full text-sm border-collapse">
+              <thead>
+                <tr className="text-left text-[var(--color-text-muted)] border-b border-[var(--color-border)]">
+                  <th className="py-2 pr-4">Entry ID</th>
+                  <th className="py-2 pr-4">Merchant URL</th>
+                  <th className="py-2 pr-4">Event Type</th>
+                  <th className="py-2 pr-4">Failed At</th>
+                  <th className="py-2 pr-4">Attempts</th>
+                  <th className="py-2">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {dlq.entries.map(entry => (
+                  <tr key={entry.id} className="border-b border-[var(--color-border)] text-[var(--color-text)]">
+                    <td className="py-2 pr-4 font-mono text-xs truncate max-w-[120px]">{entry.id}</td>
+                    <td className="py-2 pr-4 font-mono text-xs truncate max-w-[180px]">{entry.merchantUrl ?? "—"}</td>
+                    <td className="py-2 pr-4">{entry.payload?.event ?? "—"}</td>
+                    <td className="py-2 pr-4 text-xs tabular-nums">{new Date(entry.failedAt).toLocaleString()}</td>
+                    <td className="py-2 pr-4 tabular-nums">{entry.attempts}</td>
+                    <td className="py-2">
+                      <button
+                        onClick={() => handleReplayDlqEntry(entry.id)}
+                        disabled={!replayDlqEntry || dlqActionCall.state.status === "loading"}
+                        className="text-xs text-[var(--color-primary)] underline disabled:opacity-50"
+                      >
+                        Replay
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -350,6 +529,7 @@ function AdminPanelContent({
             </p>
             <div className="admin-panel__modal-actions">
               <button
+                type="button"
                 onClick={() => {
                   const address = pendingDeactivation.address;
                   setPendingDeactivation(null);
@@ -360,6 +540,7 @@ function AdminPanelContent({
                 Confirm
               </button>
               <button
+                type="button"
                 onClick={() => setPendingDeactivation(null)}
                 className="admin-panel__modal-cancel"
               >
@@ -372,14 +553,12 @@ function AdminPanelContent({
 
       {/* Audit log tab */}
       {tab === "log" && (
-        <div className="space-y-2">
-          <button
-            onClick={exportLogAsJson}
-            disabled={log.length === 0}
-            className="rounded-lg border border-[var(--color-border)] hover:bg-[var(--color-surface)] disabled:opacity-50 text-[var(--color-text)] py-1.5 px-4 text-sm transition-colors"
-          >
-            Export log as JSON
-          </button>
+        <div
+          id="admin-panel-log"
+          role="tabpanel"
+          aria-labelledby="admin-tab-log"
+          className="space-y-2"
+        >
           {log.length === 0 ? (
             <p className="text-sm text-[var(--color-text-muted)]">No actions recorded yet.</p>
           ) : (

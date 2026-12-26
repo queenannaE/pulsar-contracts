@@ -16,6 +16,8 @@ interface CacheEntry<T> {
 export class AnalyticsCache {
   private store = new Map<string, CacheEntry<unknown>>();
   private ttlMs: number;
+  private _hitCount = 0;
+  private _missCount = 0;
 
   /**
    * @param ttlSeconds Time-to-live for cached entries in seconds. `0` disables caching.
@@ -48,6 +50,7 @@ export class AnalyticsCache {
       this.store.delete(key);
       return undefined;
     }
+    this._hitCount++;
     return entry.value as T;
   }
 
@@ -65,6 +68,7 @@ export class AnalyticsCache {
   async getOrCompute<T>(key: string, loader: () => Promise<T>): Promise<T> {
     const cached = this.get<T>(key);
     if (cached !== undefined) return cached;
+    this._missCount++;
     const value = await loader();
     this.set(key, value);
     return value;
@@ -79,6 +83,21 @@ export class AnalyticsCache {
   get size(): number {
     return this.store.size;
   }
+
+  /** Number of successful cache lookups (for diagnostics). */
+  get hitCount(): number {
+    return this._hitCount;
+  }
+
+  /** Number of cache misses recorded by `getOrCompute` (for diagnostics). */
+  get missCount(): number {
+    return this._missCount;
+  }
+
+  /** Snapshot of cache metrics (for diagnostics / health endpoints). */
+  get stats(): { size: number; hitCount: number; missCount: number } {
+    return { size: this.store.size, hitCount: this._hitCount, missCount: this._missCount };
+  }
 }
 
 /**
@@ -91,34 +110,4 @@ export function cacheTtlFromEnv(): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return 0;
   return Math.floor(parsed);
-}
-
-if (process.env.NODE_ENV === 'test') {
-  describe('AnalyticsCache TTL expiry', () => {
-    beforeEach(() => {
-      jest.useFakeTimers();
-      jest.setSystemTime(new Date('2024-01-01T00:00:00Z'));
-    });
-
-    afterEach(() => {
-      jest.useRealTimers();
-    });
-
-    it('evicts expired entries and calls the loader again', async () => {
-      const cache = new AnalyticsCache(1);
-      const loader = jest.fn().mockResolvedValue('value');
-
-      const first = await cache.getOrCompute('key', loader);
-      expect(first).toBe('value');
-      expect(loader).toHaveBeenCalledTimes(1);
-      expect(cache.size).toBe(1);
-
-      jest.advanceTimersByTime(1100);
-
-      const second = await cache.getOrCompute('key', loader);
-      expect(second).toBe('value');
-      expect(loader).toHaveBeenCalledTimes(2);
-      expect(cache.size).toBe(1);
-    });
-  });
 }

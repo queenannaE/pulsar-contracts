@@ -262,7 +262,37 @@ Complete within **5 business days** of resolution.
 
 ---
 
-## 8. References
+## 8. Admin Transfer Propagation to Off-Chain Services
+
+When `transfer_admin` is invoked on-chain, the contract emits an `admin_transferred` event carrying the previous and new admin addresses. Off-chain services (API, analytics, monitoring, and webhook dispatcher) subscribe to this event and refresh their cached admin address so that the old admin is no longer treated as authoritative.
+
+### 8.1 Expected propagation delay
+
+- **Ledger close time:** the event is only observable once the transaction is included in a closed ledger (typically ~5 seconds on Stellar/Soroban).
+- **Event polling interval:** each service polls for new contract events on a fixed interval (default 5 seconds). Worst-case delay from ledger close to cache refresh is therefore roughly **one polling interval plus one ledger close time (~10 seconds)**.
+- **Streaming/webhook subscribers:** services using a streaming subscription receive the event as soon as the ledger closes, so the delay is bounded by ledger close time plus processing time (usually < 2 seconds).
+- **In-flight requests:** requests authenticated against the old admin address that were already accepted before the cache refresh may still complete. Treat the propagation window as **up to 30 seconds** for security-sensitive decisions and avoid performing admin transfers concurrently with privileged operations.
+
+### 8.2 Verifying propagation
+
+- Check the service logs for an `admin_transferred` handling entry showing the new admin address.
+- Confirm the service's cached admin (e.g. via a health/debug endpoint or startup log) matches the on-chain admin returned by the contract's admin view function.
+- Attempt an admin-gated API call with the old admin identity; it must be rejected with an authorization error.
+
+### 8.3 Fallback if the event is missed
+
+If a service does not observe the `admin_transferred` event (e.g. due to an event stream gap, downtime, or a cursor reset):
+
+1. **Manual config update:** update the configured admin address for the affected service and redeploy/reload configuration.
+2. **Restart the service:** restarting forces the service to re-read the admin address from configuration or re-sync from the contract's current admin state.
+3. **Re-sync the event cursor:** reset the event subscription cursor to the ledger of the `transfer_admin` transaction and replay events.
+4. **Verify** using the checks in Section 8.2 before restoring normal traffic.
+
+> ⚠️ Until propagation is confirmed, the old admin may retain off-chain privileges. If an admin transfer is performed during an incident, confirm propagation on all services before closing the incident.
+
+---
+
+## 9. References
 
 - Security audit documentation: see `docs/SECURITY_AUDIT.md` (this runbook is linked from there).
 - Contract error definitions: `ContractPaused` error and `Paused` storage key.

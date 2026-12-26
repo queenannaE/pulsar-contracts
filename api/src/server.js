@@ -2,15 +2,14 @@
 import express from "express";
 import morgan from "morgan";
 import { randomUUID } from "crypto";
+import { installLogger } from "./logger.js";
 import { errorMiddleware } from "./middleware/errors.js";
 import { auditMiddleware } from "./middleware/audit.js";
 import merchantsRouter from "./routes/merchants.js";
 import paymentsRouter from "./routes/payments.js";
 import healthRouter from "./routes/health.js";
 
-export function buildCorsOptions(env = process.env) {
-  const nodeEnv = env.NODE_ENV || "development";
-  const isProduction = nodeEnv === "production";
+export { buildCorsOptions, createApp } from "./app.js";
 
   if (!isProduction) {
     // Development: allow all origins.
@@ -21,7 +20,7 @@ export function buildCorsOptions(env = process.env) {
   }
 
   // Production: restrict to explicitly allowed origins.
-  const allowed = (env.CORS_ORIGINS || "")
+  const allowed = (env.CORS_ORIGINS || env.CORS_ALLOWED_ORIGINS || "")
     .split(",")
     .map((origin) => origin.trim())
     .filter(Boolean);
@@ -29,6 +28,93 @@ export function buildCorsOptions(env = process.env) {
   return {
     origin: allowed.length > 0 ? allowed : false,
     credentials: true,
+  };
+}
+
+function normalizeIp(ip) {
+  if (!ip) return "";
+  // Strip IPv4-mapped IPv6 prefix (e.g. "::ffff:127.0.0.1" -> "127.0.0.1").
+  if (ip.startsWith("::ffff:")) return ip.slice(7);
+  return ip;
+}
+
+function ipv4ToInt(ip) {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    const num = Number(part);
+    if (!Number.isInteger(num) || num < 0 || num > 255) return null;
+    value = (value << 8) | num;
+  }
+  return value >>> 0;
+}
+
+function matchesEntry(clientIp, entry) {
+  const ip = normalizeIp(clientIp);
+  const rule = entry.trim();
+  if (!rule) return false;
+
+  if (rule.includes("/")) {
+    const [network, bitsRaw] = rule.split("/");
+    const bits = Number(bitsRaw);
+    const clientInt = ipv4ToInt(ip);
+    const networkInt = ipv4ToInt(network);
+    if (clientInt === null || networkInt === null) return false;
+    if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+    if (bits === 0) return true;
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
+    return (clientInt & mask) === (networkInt & mask);
+  }
+
+  return ip === normalizeIp(rule);
+}
+
+export function parseAllowedIps(env = process.env) {
+  return (env.ADMIN_ALLOWED_IPS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function isIpAllowed(clientIp, allowedIps) {
+  if (!allowedIps || allowedIps.length === 0) return false;
+  return allowedIps.some((entry) => matchesEntry(clientIp, entry));
+}
+
+export function buildAdminIpAllowlist(env = process.env) {
+  const nodeEnv = env.NODE_ENV || "development";
+  const isProduction = nodeEnv === "production";
+  const allowedIps = parseAllowedIps(env);
+
+  return function adminIpAllowlist(req, res, next) {
+    // Development (or non-production) with no configuration: allow all.
+    if (!isProduction && allowedIps.length === 0) {
+      return next();
+    }
+
+    // Production with no configuration: deny all.
+    if (allowedIps.length === 0) {
+      const err = new Error("Forbidden");
+      err.status = 403;
+      err.code = "FORBIDDEN";
+      return next(err);
+    }
+
+    const clientIp =
+      req.ip ||
+      (req.socket && req.socket.remoteAddress) ||
+      (req.connection && req.connection.remoteAddress) ||
+      "";
+
+    if (isIpAllowed(clientIp, allowedIps)) {
+      return next();
+    }
+
+    const err = new Error("Forbidden");
+    err.status = 403;
+    err.code = "FORBIDDEN";
+    return next(err);
   };
 }
 
@@ -98,7 +184,7 @@ function buildVersionRouters() {
   };
 }
 
-export function createApp() {
+export function createApp(env = process.env) {
   const app = express();
 
   // Access logging must be registered early so all requests are captured.
@@ -116,6 +202,10 @@ export function createApp() {
 
   // Health endpoint (no auth required)
   app.use("/health", healthRouter);
+
+  // Admin endpoints are restricted by IP allowlist (SEC-027).
+  const adminIpAllowlist = buildAdminIpAllowlist(env);
+  app.use("/admin", adminIpAllowlist);
 
   // Meta endpoint listing supported versions with deprecation dates.
   app.get("/api", (req, res) => {
@@ -146,9 +236,27 @@ export function createApp() {
   return app;
 }
 
+export async function startAdminSubscription() {
+  try {
+    cachedAdminAddress = await getCurrentAdmin();
+  } catch (err) {
+    console.error("Failed to fetch current admin address:", err);
+  }
+
+  return subscribeToAdminTransfers((event) => {
+    const previous = cachedAdminAddress;
+    const next = handleAdminTransferred(event);
+    console.log(
+      `Admin transfer event received: ${previous ?? "unknown"} -> ${next ?? "unknown"}`
+    );
+  });
+}
+
 const app = createApp();
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Pulsar API running on port ${PORT}`));
+if (process.env.NODE_ENV !== "test") {
+  app.listen(PORT, () => console.log(`Pulsar API running on port ${PORT}`));
+}
 
 export default app;
